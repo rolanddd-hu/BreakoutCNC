@@ -1,0 +1,30 @@
+# Board Console
+keywords: board console terminal log communication status reports follow clear send $$ $# $g $i report save board report error alarm support
+
+Shows what the application and a GRBL-family board say to each other, and sends commands to the board.
+
+image: connection_console.png
+@ 8,42,152,29 | left | Status reports | Also show the many position messages.
+@ 164,42,76,29 | right top 4 | Follow | Always show the newest line.
+@ 244,48,80,17 | right | Clear view | Empties the list.
+@ 11,82,37,23 | left | Sent | Blue, with **>**.
+@ 16,106,160,168 | right | Answer | From the board. **ok** means accepted.
+@ 8,285,365,29 | left | Command | Type it here, then **Send** or `Enter`.
+@ 8,321,210,28 | right | Frequent commands | One click sends them.
+@ 8,356,137,28 | left | Report | Saves everything about the board to a file.
+
+## The four buttons
+
+= $$ | All settings
+= $# | Offsets stored in the board
+= $G | Active modes
+= $I | Version of the firmware
+
+## Good to know
+
+- Commands are only sent while the machine stands still.
+- `G10` and `G92` typed here change the offsets **in the board**. The application does not use them: use the MDI line instead.
+- `$H` starts homing. It is locked until the end stops were checked.
+- Make a **board report** when something behaves strangely and add it to your question. It only reads from the board.
+
+see: connection/grbl_settings, program/mdi, help/trouble

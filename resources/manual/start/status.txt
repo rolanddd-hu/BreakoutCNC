@@ -1,0 +1,29 @@
+# Status, start and E-stop
+keywords: status state cycle start emergency stop e-stop estop reset ready idle cutting hold homing jog probing tool change disconnected big buttons green red
+
+These controls stay at the bottom left, in every layout.
+
+image: start_status.png
+@ 8,6,434,26 | right | Status | What the machine does at this moment.
+@ 8,37,213,64 | left | Cycle start | Runs the program, or continues it after a pause.
+@ 229,37,213,64 | right | Emergency stop | Stops everything at once. In E-stop it becomes **RESET E-STOP**.
+
+## What the status says
+
+= DISCONNECTED | No board and no simulator. Open Settings, Connection.
+= E-STOP ACTIVE | Nothing can move. Remove the cause, then press **RESET E-STOP**.
+= READY / IDLE | The machine waits for you.
+= CUTTING G-CODE | A program runs.
+= FEED HOLD (PAUSED) | A program is paused. **CYCLE START** continues.
+= MANUAL JOG | An axis moves by hand or by an MDI command.
+= HOMING | The axes look for their home switches.
+= PROBING (G31) | The tool moves until the probe touches.
+= PIERCE DELAY (G4) | The program waits, for example for the plasma to pierce.
+= TOOL CHANGE (M6) | The program waits for the next tool. **CYCLE START** becomes **RESUME CYCLE (M6)**.
+= SPINDLE RAMP / SPINDLE STOP | The spindle gets up to speed or slows down.
+
+warning: **EMERGENCY STOP** is a function of the program. It does not replace an E-stop button that cuts the power of the drives and the spindle.
+
+note: With a height map in use the button says **CYCLE START surface compensated**, so you know that the program follows the measured surface.
+
+see: dro/alarm, start/safety, program/run

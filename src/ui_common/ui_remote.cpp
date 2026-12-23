@@ -1,6 +1,11 @@
 #include "ui_common/ui_remote.h"
 #include "imgui.h"
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+#include "imgui_internal.h"
+#endif
 #include <GLFW/glfw3.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -100,14 +105,127 @@ ImGuiKey keyFor(const std::string& n) {
     if (n == "down") return ImGuiKey_DownArrow;
     if (n == "left") return ImGuiKey_LeftArrow;
     if (n == "right") return ImGuiKey_RightArrow;
+    if (n == "pageup") return ImGuiKey_PageUp;
+    if (n == "pagedown") return ImGuiKey_PageDown;
+    if (n == "home") return ImGuiKey_Home;
+    if (n == "end") return ImGuiKey_End;
+    if (n == "shift") return ImGuiMod_Shift;
+    if (n == "ctrl") return ImGuiMod_Ctrl;
+    if (n == "f1") return ImGuiKey_F1;
     if (n == "f12") return ImGuiKey_F12;
     if (n == "a") return ImGuiKey_A;
     return ImGuiKey_None;
 }
 
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+// Capture build (-DIMGUI_ENABLE_TEST_ENGINE): ImGui reports every control it draws, so commands can name a control and
+// each screenshot comes with a list of what is where
+struct DrawnItem {
+    ImGuiID id = 0;
+    ImRect rect, full, clip; // Control, control with its label, visible area
+    std::string window, label;
+    std::string state;
+};
+std::vector<DrawnItem> s_items;
+int s_items_frame = -1;
+
+std::vector<DrawnItem>& itemsOf(ImGuiContext* ctx) {
+    if (ctx->FrameCount != s_items_frame) {
+        s_items_frame = ctx->FrameCount;
+        s_items.clear();
+    }
+    return s_items;
+}
+
+// "Label" or "Label@2" (the second one); the text before or after ## counts, too
+const DrawnItem* findItem(std::string name) {
+    int nth = 1;
+    if (const size_t at = name.rfind('@'); at != std::string::npos && at + 1 < name.size()) {
+        nth = std::max(1, std::atoi(name.c_str() + at + 1));
+        name.resize(at);
+    }
+    // Controls first, then plain texts: a button's text is both
+    for (int pass = 0; pass < 2; ++pass) for (const auto& i : s_items) {
+        if ((i.state == "text") != (pass == 1)) continue;
+        const size_t h = i.label.find("##");
+        const bool same = i.label == name || (h != std::string::npos && (i.label.substr(0, h) == name || i.label.substr(h) == name));
+        if (!same || !i.clip.Contains(i.rect.GetCenter())) continue;
+        if (--nth == 0) return &i;
+    }
+    return nullptr;
+}
+
+void writeItems(const std::filesystem::path& file) {
+    std::ofstream ofs(file, std::ios::trunc | std::ios::binary);
+    const auto box = [&](const ImRect& r) {
+        ofs << std::lround(r.Min.x) << ' ' << std::lround(r.Min.y) << ' ' << std::lround(r.GetWidth()) << ' ' << std::lround(r.GetHeight()) << '\t';
+    };
+    for (const auto& i : s_items) {
+        if (!i.clip.Overlaps(i.full)) continue;
+        box(i.rect);
+        box(i.full);
+        box(i.clip);
+        ofs << i.window << '\t' << i.state << '\t' << i.label << '\n';
+    }
+}
+#endif
+
 } // namespace
+} // namespace rnr::ui
+
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext* ctx, ImGuiID id, const ImRect& bb, const ImGuiLastItemData* data) {
+    rnr::ui::DrawnItem i;
+    i.id = id;
+    i.rect = bb;
+    i.full = data ? data->Rect : bb;
+    if (const ImGuiWindow* w = ctx->CurrentWindow) {
+        i.clip = data ? w->ClipRect : w->Rect();
+        i.window = w->Name;
+    }
+    i.state = data ? "item" : "window";
+    if (ctx->CurrentItemFlags & ImGuiItemFlags_Disabled) i.state += ",disabled";
+    rnr::ui::itemsOf(ctx).push_back(std::move(i));
+}
+
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext* ctx, ImGuiID id, const char* label, ImGuiItemStatusFlags flags) {
+    auto& items = rnr::ui::itemsOf(ctx);
+    for (auto it = items.rbegin(); it != items.rend(); ++it) {
+        if (it->id != id) continue;
+        it->label = label ? label : "";
+        if (flags & ImGuiItemStatusFlags_Checked) it->state += ",checked";
+        if (flags & ImGuiItemStatusFlags_Opened) it->state += ",open";
+        return;
+    }
+}
+
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
+const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return nullptr; }
+
+// Called by an ImGui copy whose ImDrawList::AddText reports the texts it draws (not in the original)
+void UiRemoteHook_Text(const char* begin, const char* end, float x, float y, float w, float h) {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (!ctx || !ctx->TestEngineHookItems || !ctx->WithinFrameScope) return;
+    rnr::ui::DrawnItem i;
+    i.rect = i.full = ImRect(x, y, x + w, y + h);
+    if (const ImGuiWindow* win = ctx->CurrentWindow) {
+        i.clip = win->ClipRect;
+        i.window = win->Name;
+    }
+    i.state = "text";
+    i.label.assign(begin, end);
+    for (char& c : i.label) if (c == '\n' || c == '\t') c = ' ';
+    rnr::ui::itemsOf(ctx).push_back(std::move(i));
+}
+#endif
+
+namespace rnr::ui {
 
 UiRemote::UiRemote(std::string dir) : dir_(std::move(dir)) {
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+    ImGui::GetCurrentContext()->TestEngineHookItems = true;
+    std::ofstream(std::filesystem::path(dir_) / "ui_remote_missing.txt", std::ios::trunc);
+#endif
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(dir_) / "ui_remote_shots", ec);
     std::ofstream(std::filesystem::path(dir_) / "ui_remote_commands.txt", std::ios::trunc);
@@ -139,6 +257,13 @@ void UiRemote::injectEvents(bool* request_close) {
     ImGuiIO& io = ImGui::GetIO();
     ++frame_;
     if (frame_ % 10 == 0) loadCommands();
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+    for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+        for (const auto& name : hidden_) {
+            if (std::strstr(w->Name, name.c_str())) w->HiddenFramesCannotSkipItems = 2;
+        }
+    }
+#endif
     // The virtual mouse wins over the real one (the platform backend posted the real position first)
     if (mx_ >= 0.0f) io.AddMousePosEvent(mx_, my_);
     if (wait_frames_ > 0) {
@@ -157,6 +282,31 @@ void UiRemote::injectEvents(bool* request_close) {
         wait_frames_ = wait;
         writeStatus();
     };
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+    if (cmd == "hide" || cmd == "unhide") {
+        // hide TEXT: windows whose name contains it are not drawn
+        std::string name;
+        is >> name;
+        std::erase(hidden_, name);
+        if (cmd == "hide") hidden_.push_back(name);
+        done(3);
+        return;
+    }
+    if (cmd == "tap" || cmd == "over") {
+        // By name: becomes a click or move at the middle of the control
+        std::string name;
+        std::getline(is, name);
+        while (!name.empty() && name[0] == ' ') name.erase(0, 1);
+        if (const DrawnItem* i = findItem(name)) {
+            const ImVec2 c = i->rect.GetCenter();
+            commands_[next_] = (cmd == "tap" ? "click " : "move ") + std::to_string(c.x) + " " + std::to_string(c.y);
+        } else {
+            std::ofstream(std::filesystem::path(dir_) / "ui_remote_missing.txt", std::ios::app) << name << "\n";
+            done(0);
+        }
+        return;
+    }
+#endif
     if (cmd == "move" || cmd == "click" || cmd == "dclick" || cmd == "scroll") {
         float x = 0, y = 0;
         is >> x >> y;
@@ -223,6 +373,13 @@ void UiRemote::injectEvents(bool* request_close) {
         done(3);
         return;
     }
+    if (cmd == "hold" || cmd == "unhold") {
+        std::string name;
+        is >> name;
+        io.AddKeyEvent(keyFor(name), cmd == "hold");
+        done(1);
+        return;
+    }
     if (cmd == "wait") {
         int n = 0;
         is >> n;
@@ -249,6 +406,9 @@ void UiRemote::afterRender(int w, int h) {
     glReadBuffer(GL_BACK);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     writePng((std::filesystem::path(dir_) / "ui_remote_shots" / (shot_name_ + ".png")).string(), w, h, px);
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+    writeItems(std::filesystem::path(dir_) / "ui_remote_shots" / (shot_name_ + ".txt"));
+#endif
     shot_name_.clear();
     ++next_;
     step_ = 0;

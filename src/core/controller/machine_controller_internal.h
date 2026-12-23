@@ -86,12 +86,21 @@ inline void sanitizeConfig(MachineConfig& c) {
     }
     c.pulse_rate_khz = MachineConfig::snapPulseRateKhz(c.pulse_rate_khz);
     if (c.estop_pin > 12) c.estop_pin = 0;
+    c.gantry_square_max_mm = std::isfinite(c.gantry_square_max_mm)
+        ? std::clamp(c.gantry_square_max_mm, MachineConfig::kMinGantrySquareMm, MachineConfig::kMaxGantrySquareMm)
+        : 5.0;
     c.start_safe_z_mm = std::isfinite(c.start_safe_z_mm) ? std::clamp(c.start_safe_z_mm, 0.0, 1000.0) : 25.0;
     c.corner_tolerance_mm = std::isfinite(c.corner_tolerance_mm)
         ? std::clamp(c.corner_tolerance_mm, MachineConfig::kMinCornerToleranceMm, MachineConfig::kMaxCornerToleranceMm)
         : 0.02;
     c.curve_accel_pct = std::clamp(c.curve_accel_pct, MachineConfig::kMinCurveAccelPct, MachineConfig::kMaxCurveAccelPct);
     if (c.probe.probe_pin > 12) c.probe.probe_pin = 0;
+    c.probe.touch_off_search_mm = std::isfinite(c.probe.touch_off_search_mm)
+        ? std::clamp(c.probe.touch_off_search_mm, ProbeConfig::kMinTouchOffSearchMm, ProbeConfig::kMaxTouchOffSearchMm)
+        : ProbeConfig{}.touch_off_search_mm;
+    c.probe.floating_head_travel_mm = std::isfinite(c.probe.floating_head_travel_mm)
+        ? std::clamp(c.probe.floating_head_travel_mm, 0.0, ProbeConfig::kMaxFloatingHeadTravelMm)
+        : 0.0;
     c.spindle_ramp_up_s   = std::clamp(std::isfinite(c.spindle_ramp_up_s) ? c.spindle_ramp_up_s : 0.0, 0.0, 30.0);
     c.spindle_ramp_down_s = std::clamp(std::isfinite(c.spindle_ramp_down_s) ? c.spindle_ramp_down_s : 0.0, 0.0, 30.0);
     if (!c.is_mill) {

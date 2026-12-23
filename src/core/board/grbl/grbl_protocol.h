@@ -24,6 +24,7 @@ enum class Realtime : uint8_t {
     RapidOv100, RapidOv50, RapidOv25,
     SpindleOv100, SpindleOvPlus10, SpindleOvMinus10, SpindleOvPlus1, SpindleOvMinus1,
     SpindleStop, FloodToggle, MistToggle,
+    FullReport, // grblHAL: one status report with every field (also what it otherwise sends only after a change)
 };
 
 uint8_t realtimeByte(Realtime c, bool top_bit) noexcept;
@@ -64,6 +65,14 @@ public:
     // After a reset the board forgets every line it had not answered yet
     void forgetUnacknowledged();
 
+    // An "ok" can get lost on the way (seen now and then on an Arduino Nano while the status is polled). The
+    // line was carried out, but its sender would wait for ever. $G is accepted in every state, and answers come in order:
+    // when its [GC:...] arrives, every line sent before it is done. poll() then returns the missing Acks.
+    bool canSendQuery() const { return pending_bytes_ + kQueryBytes <= rx_buffer_bytes_ - 1; }
+    uint32_t sendQuery() { return sendLine("$G"); }
+    bool queryPending() const;
+    Clock::time_point lastExchange() const { return last_exchange_; } // Last line sent or answered
+
     // Real-time command byte, written at once (between lines). Any thread.
     bool realtime(Realtime c, bool top_bit = false);
 
@@ -85,12 +94,17 @@ private:
     std::deque<std::string> queue_;
     Clock::time_point last_receive_{};
 
+    static constexpr size_t kQueryBytes = 3; // "$G\n": canSend() keeps this much room free for it
     struct Pending {
         uint32_t ticket = 0;
         size_t   bytes = 0;
+        bool     query = false;    // $G
+        bool     answered = false; // Its [GC:...] has arrived, the ok not yet
     };
+    void recoverLostAcks(std::vector<FirmwareMessage>& out);
     std::deque<Pending> pending_;
     size_t   pending_bytes_ = 0;
+    Clock::time_point last_exchange_{};
     size_t   rx_buffer_bytes_ = 128;
     uint32_t next_ticket_ = 1;
 };

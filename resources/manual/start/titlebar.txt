@@ -1,0 +1,26 @@
+# Title bar
+keywords: title bar full minimal layout theme dark light sun moon color colour monokai mariana solarized ayu full screen fullscreen f11 maximize minimize close help question mark version update plasma laser mode
+
+The buttons for the window itself. The picture shows BreakoutCut: BreakoutMill has no **PLASMA / LASER** switch.
+
+image: start_titlebar.png
+@ 15,5,129,23 | left top 4 | Plasma or laser | BreakoutCut only. The settings and the demo program change with it.
+@ 190,5,128,23 | right | Layout | **MINIMAL** hides the settings for running jobs.
+@ 14,50,30,30 | left | Manual | Opens and closes this manual, like `F1`.
+@ 60,50,75,30 | left bottom | Theme | Sun: light. Moon: dark. The active one is underlined.
+@ 152,50,30,30 | right bottom 25 | Full screen | On and off, like `F11`.
+@ 198,50,122,30 | right | Window | Minimize, maximize and close.
+
+## Themes
+
+= Dark (moon) | Dark, Monokai, Mariana, Solarized Dark
+= Light (sun) | Light, Ayu Light, Solarized Light
+
+The first click on the sun or the moon brings back the theme you last used in that group. Each further click goes to the next theme of the group. The tooltip shows its name, and your choice is saved.
+
+## Good to know
+
+- The left end shows the name and version of the application. When a newer version exists, **New version** appears next to it. Nothing is downloaded or installed by itself.
+- When you close the window while the machine moves, the application asks first: see *Questions the application asks*.
+
+see: start/window, start/minimal, program/questions

@@ -1,0 +1,30 @@
+# Surface: smoothing and start
+keywords: surface probing smoothing rigid balanced spline start run running abort progress points interpolation
+
+The second half of the tab: how the points are connected, and the start button.
+
+image: probe_surface_run.png
+@ 18,50,316,29 | left top 4 | Smoothing | From flat facets to soft curves.
+@ 342,50,76,29 | right top 4 | Apply | Uses another smoothing for a finished map.
+@ 18,95,400,28 | left | Presets | Blue is active.
+@ 13,136,282,23 | right | Profile | The choice in words.
+@ 8,224,419,38 | left | Start | **The machine moves.** Clip attached?
+
+## Smoothing
+
+= 0% Rigid | Straight between the points. Never goes beyond the measured heights.
+= 50% Balanced | Soft transitions. Good for nearly everything.
+= 100% Spline | The softest curve, for really curved surfaces
+
+You can change it after probing too. **Surface preview** in the toolpath view shows the result before you press **Apply**.
+
+## While it runs
+
+- The probe goes from point to point in a zigzag.
+- The state line counts the points, for example **Point 7 of 25**.
+- **ABORT SURFACE PROBING** stops it. `Esc` too.
+- The other fields are gray until it has finished.
+
+warning: Attach the probe clip before you start. Without it the tool does not feel the surface and drives in, up to the depth set under *Probe Settings*.
+
+see: probe/surface, probe/surface_result

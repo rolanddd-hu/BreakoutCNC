@@ -21,7 +21,7 @@ bool FirmwarePlannedPath::sendConsoleLine(const std::string& line_in, std::strin
     ScriptLine l;
     l.text = line;
     l.quiet = line.rfind("$H", 0) == 0;
-    l.collect = line == "$CD" || line == "$S";
+    l.collect = line == "$CD"; // The configuration; $S lists other values and must not replace it
     std::vector<ScriptLine> lines{l};
     if (line.rfind("$H", 0) != 0 && line.find('=') == std::string::npos) {
         // The command may have changed offsets: re-read them (F is taken from G54 again by every job)
@@ -69,9 +69,29 @@ void FirmwarePlannedPath::readCodesOrParams(Clock::time_point now) {
         return;
     }
     codes_target_ = 0;
+    if (fw_.flavour == board::grbl::Flavour::FluidNC && phase_ != Phase::ReadConfig) {
+        // Its $ settings are read-only copies: the values that can be changed are those of the configuration
+        collected_.clear();
+        phase_ = Phase::ReadConfig;
+        phase_deadline_ = now + kSettingsTimeout;
+        sendHandshakeLine("$CD");
+        return;
+    }
     phase_ = Phase::ReadParams;
     phase_deadline_ = now + kIdentifyTimeout;
     sendHandshakeLine("$#");
+}
+
+bool FirmwarePlannedPath::takeConfig() {
+    auto items = board::grbl::parseFluidNcConfig(collected_);
+    collected_.clear();
+    if (items.empty()) return false;
+    settings_.items = std::move(items);
+    settings_.yaml = true;
+    settings_.status = "Read " + std::to_string(settings_.items.size()) + " configuration values";
+    showRefused();
+    ++settings_.revision;
+    return true;
 }
 
 std::string FirmwarePlannedPath::alarmText(int code) const {
@@ -209,8 +229,34 @@ std::string FirmwarePlannedPath::boardReportText() const {
     return r;
 }
 
-void FirmwarePlannedPath::requestSettings() {
+void FirmwarePlannedPath::showRefused() {
+    for (const auto& [id, why] : refused_) {
+        for (auto& it : settings_.items) {
+            if (it.id == id || "/" + it.id == id || it.id == "/" + id) it.error = why;
+        }
+    }
+    if (!refused_.empty()) settings_.status = refused_note_;
+}
+
+// True when the board reports another Steps/mm than before the settings were written. The changed axes are no longer homed
+bool FirmwarePlannedPath::stepsChanged() {
+    bool changed = false;
+    for (size_t a = 0; a < 4; ++a) {
+        if (std::abs(fw_.steps_per_mm[a] - steps_before_[a]) < 1e-6) continue;
+        changed = true;
+        fb_.homed[a] = false;
+    }
+    return changed;
+}
+
+void FirmwarePlannedPath::requestSettings(bool after_write) {
     if (!canStart(nullptr)) return;
+    if (after_write) {
+        steps_before_ = fw_.steps_per_mm;
+        steps_check_ = true;
+    } else {
+        refused_.clear();
+    }
     settings_.loading = true;
     ++settings_.revision;
     std::vector<ScriptLine> lines;
@@ -239,6 +285,7 @@ bool FirmwarePlannedPath::writeSettings(const std::vector<std::pair<std::string,
         for (auto& it : settings_.items) {
             if (it.id == id) it.error.clear();
         }
+        refused_.erase(id);
         ScriptLine l;
         l.text = "$" + id + "=" + value;
         lines.push_back(l);

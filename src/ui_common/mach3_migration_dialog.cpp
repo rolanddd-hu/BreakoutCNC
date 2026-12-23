@@ -780,10 +780,10 @@ bool Mach3MigrationDialog::renderMachineTestPhase(
                                   ImVec2(0.0f, 0.0f)))
             {
                 ImGui::TableSetupScrollFreeze(1, 1);
-                ImGui::TableSetupColumn("Axis",                ImGuiTableColumnFlags_WidthFixed, 240.0f);
-                ImGui::TableSetupColumn("Expected + Motion",   ImGuiTableColumnFlags_WidthFixed, 320.0f);
+                ImGui::TableSetupColumn("Axis",                ImGuiTableColumnFlags_WidthFixed, 200.0f);
+                ImGui::TableSetupColumn("Expected + Motion",   ImGuiTableColumnFlags_WidthFixed, 265.0f);
                 ImGui::TableSetupColumn("Safe Nudge Controls", ImGuiTableColumnFlags_WidthFixed, 185.0f);
-                ImGui::TableSetupColumn("Direction Polarity",  ImGuiTableColumnFlags_WidthFixed, 165.0f);
+                ImGui::TableSetupColumn("Direction Polarity",  ImGuiTableColumnFlags_WidthFixed, 140.0f);
                 ImGui::TableSetupColumn("Verification Status", ImGuiTableColumnFlags_WidthFixed, 190.0f);
                 ImGui::TableHeadersRow();
 
@@ -793,8 +793,10 @@ bool Mach3MigrationDialog::renderMachineTestPhase(
                     ImGui::TableNextRow();
 
                     ImGui::TableSetColumnIndex(0);
+                    ImGui::PushTextWrapPos(0.0f);
                     ImGui::TextColored(a == 2 ? theme::pal().text_warn : ImGui::GetStyleColorVec4(ImGuiCol_Text),
                                        "%s", axis_labels[a]);
+                    ImGui::PopTextWrapPos();
 
                     ImGui::TableSetColumnIndex(1);
                     ImGui::TextWrapped("%s", pos_expected[a]);

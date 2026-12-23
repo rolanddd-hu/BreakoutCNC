@@ -115,6 +115,7 @@ add_library(rnr_core STATIC
     src/core/controller/machine_controller.cpp
     src/core/controller/machine_controller_coordinates.cpp
     src/core/controller/machine_controller_jog.cpp
+    src/core/controller/machine_controller_switch_check.cpp
     src/core/controller/machine_controller_outputs.cpp
     src/core/controller/machine_controller_homing_probing.cpp
     src/core/controller/machine_controller_program.cpp
@@ -149,6 +150,7 @@ add_library(rnr_core STATIC
     src/core/update/version_check.cpp
     src/core/controller/program_check.cpp
     src/core/util/utf8_path.cpp
+    src/core/util/png_decode.cpp
     src/core/util/app_paths.cpp
 )
 target_include_directories(rnr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -203,6 +205,7 @@ add_library(rnr_ui_common STATIC
     src/ui_common/io_status_bar.cpp
     src/ui_common/board_panels.cpp
     src/ui_common/fake_board_mode.cpp
+    src/ui_common/fake_board_panel.cpp
     src/ui_common/ui_remote.cpp
     src/ui_common/gcode_panel.cpp
     src/ui_common/scripting_panel.cpp
@@ -214,8 +217,12 @@ add_library(rnr_ui_common STATIC
     src/ui_common/remote_upload.cpp
     src/ui_common/app_shell.cpp
     src/ui_common/machine_settings_sections.cpp
+    src/ui_common/settings_search.cpp
+    src/ui_common/steps_calibration_card.cpp
     src/ui_common/tool_table_panel.cpp
     src/ui_common/lua_guide.cpp
+    src/ui_common/manual_doc.cpp
+    src/ui_common/manual_window.cpp
 )
 target_include_directories(rnr_ui_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(rnr_ui_common PUBLIC rnr_core imgui_lib)
@@ -252,7 +259,8 @@ add_executable(grbl_hardware_check tests/grbl_hardware_check.cpp)
 target_link_libraries(grbl_hardware_check PRIVATE rnr_core)
 
 # 6e. Regression tests for the code review findings (docs/CODE_REVIEW_FINDINGS.md)
-add_executable(regression_tests tests/regression_tests.cpp)
+add_executable(regression_tests tests/regression_tests.cpp
+    src/ui_common/manual_doc.cpp) # No ImGui in it: the manual's files and its search are tested here
 target_link_libraries(regression_tests PRIVATE rnr_core)
 
 # 7. Executable: BreakoutCut (Dual-Mode Plasma & Laser Cutter Controller)
@@ -322,6 +330,7 @@ endforeach()
 install(TARGETS BreakoutMill BreakoutCut RUNTIME DESTINATION .)
 install(DIRECTORY scripts/ DESTINATION scripts)
 install(DIRECTORY resources/icons/ DESTINATION resources/icons)
+install(DIRECTORY resources/manual/ DESTINATION resources/manual) # User manual (F1)
 install(FILES README.md LICENSE CHANGELOG.md THIRD_PARTY_NOTICES.md DESTINATION .)
 install(FILES docs/HARDWARE_VALIDATION_CHECKLIST.md docs/USER_GUIDE.md DESTINATION docs)
 install(DIRECTORY docs/images/ DESTINATION docs/images) # Screenshots used by the user guide

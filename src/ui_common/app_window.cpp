@@ -1,10 +1,12 @@
 #include "breakout_version.h"
 #include "ui_common/app_window.h"
+#include "ui_common/manual_window.h"
 #include "ui_common/ui_remote.h"
 #include "ui_common/frame_stats.h"
 #include "ui_common/theme.h"
 #include "core/controller/motion_controller.h"
 #include "imgui.h"
+#include "imgui_internal.h" // GetTopMostPopupModal
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
@@ -162,8 +164,8 @@ static LRESULT CALLBACK CustomWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if (right)           return HTRIGHT;
             if (bottom)          return HTBOTTOM;
             if (top) {
-                // Keep caption buttons (2 themes/fullscreen/min/max/close in right 278px) clickable without top resize hijacking
-                if (pt.x < rc.right - 282) {
+                // Keep caption buttons (manual/2 themes/fullscreen/min/max/close in right 324px) clickable without top resize hijacking
+                if (pt.x < rc.right - 328) {
                     return HTTOP;
                 }
             }
@@ -211,6 +213,7 @@ namespace rnr::ui {
 
 ImFont* AppWindow::s_gcode_font_     = nullptr;
 ImFont* AppWindow::s_dro_font_       = nullptr;
+ImFont* AppWindow::s_text_font_      = nullptr;
 
 static void fitWindowToWorkArea(GLFWwindow* window);
 
@@ -355,6 +358,12 @@ AppWindow::AppWindow(const std::string& title, int width, int height)
         s_gcode_font_ = io.Fonts->AddFontFromFileTTF(digital_font_path, 16.0f);
         s_dro_font_   = io.Fonts->AddFontFromFileTTF(digital_font_path, 26.0f);
     }
+
+    const char* text_font_path = "C:/Windows/Fonts/segoeui.ttf";
+    if (std::filesystem::exists(text_font_path)) {
+        s_text_font_ = io.Fonts->AddFontFromFileTTF(text_font_path, 16.0f);
+    }
+    manual_ = std::make_shared<ManualWindow>();
 
     theme::setMode(theme::Mode::Dark); // The app switches to its saved theme after loading the settings
 
@@ -548,6 +557,10 @@ int AppWindow::runLoop(const std::function<void()>& render_callback) {
         if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) {
             toggleFullscreen();
         }
+        // F1: user manual (not over a dialog that must be answered first: the manual would be behind it)
+        if (ImGui::IsKeyPressed(ImGuiKey_F1, false) && (manual_->isOpen() || !ImGui::GetTopMostPopupModal())) {
+            manual_->toggle();
+        }
         // F12: performance overlay
         if (ImGui::IsKeyPressed(ImGuiKey_F12, false)) {
             perf_overlay_visible_ = !perf_overlay_visible_;
@@ -584,6 +597,7 @@ int AppWindow::runLoop(const std::function<void()>& render_callback) {
         }
 
         ImGui::End();
+        manual_->render();
 
         if (perf_overlay_visible_) {
             renderPerfOverlay();
@@ -697,6 +711,7 @@ void AppWindow::renderCustomTitleBar() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     const theme::Palette& pal = theme::pal();
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.title_bg));
+    int new_theme = -1;
 
     if (ImGui::Begin("##CustomTitleBar", nullptr, flags)) {
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
@@ -712,10 +727,10 @@ void AppWindow::renderCustomTitleBar() {
             pal.title_separator,
             1.0f);
 
-        // Control buttons geometry (light themes, dark themes, fullscreen, minimize, maximize: 46px each, close: 48px)
+        // Control buttons geometry (manual, light themes, dark themes, fullscreen, minimize, maximize: 46px each, close: 48px)
         const float btn_w = 46.0f;
         const float close_w = 48.0f;
-        const float buttons_total_w = btn_w * 5.0f + close_w;
+        const float buttons_total_w = btn_w * 6.0f + close_w;
 
         // Left side: the window title
         const float title_x = pos.x + 12.0f;
@@ -973,10 +988,19 @@ void AppWindow::renderCustomTitleBar() {
             return pressed;
         };
 
-        const float thm_light_x = right_x - buttons_total_w;
+        const float manual_x    = right_x - buttons_total_w;
+        const float thm_light_x = right_x - (btn_w * 5.0f + close_w);
         const float thm_dark_x  = right_x - (btn_w * 4.0f + close_w);
         const float fs_x  = right_x - (btn_w * 3.0f + close_w);
         const float min_x = right_x - (btn_w * 2.0f + close_w);
+
+        // User manual: a question mark in a circle
+        const auto draw_help = [](ImDrawList* dl, float cx, float cy, ImU32 col) {
+            dl->AddCircle(ImVec2(cx, cy), 7.4f, col, 24, 1.4f);
+            const ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(13.0f, 100.0f, 0.0f, "?");
+            dl->AddText(ImGui::GetFont(), 13.0f, ImVec2(cx - sz.x * 0.5f, cy - sz.y * 0.5f), col, "?");
+        };
+        if (renderButton("##TitleManualBtn", manual_x, btn_w, draw_help, false, "User manual (F1)")) manual_->toggle();
 
         // Light themes (sun) and dark themes (moon): a click switches to that family, or to its next theme when
         // the family is already active. The active family's icon is underlined.
@@ -1010,10 +1034,7 @@ void AppWindow::renderCustomTitleBar() {
                                    ImGui::ColorConvertFloat4ToU32(pal.border_accent), 2.0f);
             }
             if (pressed) {
-                theme::setTheme(target);
-                if (on_theme_changed_) {
-                    on_theme_changed_(theme::isLight());
-                }
+                new_theme = target; // Applied after this window: PopStyleColor below would bring an old color back
             }
         };
         theme_button("##TitleLightThemeBtn", thm_light_x, theme::Mode::Light, draw_sun);
@@ -1119,6 +1140,10 @@ void AppWindow::renderCustomTitleBar() {
     ImGui::End();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(3);
+    if (new_theme >= 0) {
+        theme::setTheme(new_theme);
+        if (on_theme_changed_) on_theme_changed_(theme::isLight());
+    }
 }
 
 static GLFWmonitor* getCurrentMonitor(GLFWwindow* window) {

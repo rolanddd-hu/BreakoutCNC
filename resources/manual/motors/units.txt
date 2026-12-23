@@ -1,0 +1,20 @@
+# Units and Mach3 import
+keywords: metric imperial millimetre millimeter inch inches unit units mach3 xml migrate import profile velocity speed unit
+
+The first card of the **Motors** section. Choose your units before you enter anything else.
+
+image: motors_units.png
+@ 16,78,399,30 | left | Mach3 import | Reads motors, pins, homing and limits from a Mach3 profile.
+@ 16,187,222,30 | left | Velocity unit | Speeds per minute or per second.
+@ 2,3,428,29 | right | Section title | Click it to open or close the section.
+@ 151,133,262,29 | right | Metric or imperial | For all settings and the readout. The blue one is active.
+
+## Settings
+
+= MIGRATE FROM MACH3 XML... | Opens an assistant that reads a Mach3 profile and then checks the machine with you step by step. Nothing is lost in Mach3: the file is only read.
+= Unit of Measurement | **METRIC** uses mm, mm/min and Steps/mm. **IMPERIAL** uses inches, inches per minute and Steps/inch. The values are converted, so the machine behaves the same.
+= Velocity Unit | How **Max Speed** is shown on the motor cards: mm/min or mm/s, in/min or in/s.
+
+note: This does not change your programs. A program says itself which unit it uses, with G20 (inches) or G21 (millimetres).
+
+see: motors/axis, mach3/import, dro/position

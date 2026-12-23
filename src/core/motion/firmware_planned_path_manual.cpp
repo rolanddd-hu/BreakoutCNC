@@ -165,6 +165,7 @@ bool FirmwarePlannedPath::jogStep(size_t axis, double delta_mm, double feed, std
         return false;
     }
     jog_step_acked_ = false;
+    jog_cancelling_ = false;
     status_since_ack_ = false;
     script_line_sent_at_ = Clock::now();
     op_ = Op::JogStep;
@@ -175,10 +176,61 @@ void FirmwarePlannedPath::setJogVelocity(const std::array<double, 4>& v) {
     jog_vel_ = v;
 }
 
+void FirmwarePlannedPath::cancelJog(Clock::time_point now) {
+    protocol_.realtime(Realtime::JogCancel);
+    jog_vel_ = {};
+    if (!jog_cancelling_) jog_cancel_first_ = now;
+    jog_cancelling_ = true;
+    jog_cancel_at_ = now;
+}
+
+bool FirmwarePlannedPath::jogCancelled(Clock::time_point now) {
+    const auto since = now - jog_cancel_at_;
+    if (fw_state_ == "Jog" && last_status_ - std::max(jog_cancel_first_, last_move_at_) > kHungTime) {
+        freeHungBoard();
+        return false;
+    }
+    if (fw_state_ == "Jog" && last_status_ > jog_cancel_at_ && since > std::chrono::milliseconds(300)) {
+        // GRBL 1.1 runs jog lines it had not read when the cancel came: cancel those as well
+        protocol_.realtime(Realtime::JogCancel);
+        jog_cancel_at_ = now;
+        return false;
+    }
+    if (fw_state_ != "Idle" || last_status_ <= jog_cancel_at_ || since <= std::chrono::milliseconds(120)) return false;
+    // grblHAL drops the jog lines it has not read yet and never answers them: without this the next command would wait
+    // for those answers for ever
+    if (protocol_.unacknowledged() != 0) {
+        if (since <= kJogDropTime) return false;
+        protocol_.forgetUnacknowledged();
+        return true;
+    }
+    return status_since_ack_;
+}
+
+// Seen on a grblHAL board (1.1f.20261117) with a very low acceleration ($120 = 10): a jog cancel or a feed hold while the
+// axis still speeds up can end at rest in state "Jog" / "Hold:1" for good. Neither another cancel, a feed hold nor a
+// cycle start ends that, only a reset. The axes stand still, so the position stays right, but the board raises ALARM:3 and forgets its homing.
+void FirmwarePlannedPath::freeHungBoard() {
+    log_->add(LogDir::Error, "The board hangs while stopping (" + fb_.firmware_state + ", not moving): resetting it");
+    const Op from = op_;
+    op_ = Op::None;
+    jog_cancelling_ = false;
+    if (!startRecovery(nullptr)) return;
+    recover_from_ = from;
+}
+
 void FirmwarePlannedPath::pumpJog(Clock::time_point now) {
     double speed = 0.0;
     for (double x : jog_vel_) speed += x * x;
     speed = std::sqrt(speed);
+
+    double same_way = 0.0;
+    for (size_t a = 0; speed > 1e-6 && a < 4; ++a) same_way += (jog_vel_[a] / speed) * jog_dir_[a];
+    if (jog_blocked_ && op_ != Op::JogContinuous) {
+        // Refused by the board: not again every tick, only after the control was released or in another direction
+        if (speed > 1e-6 && same_way > 0.999) return;
+        jog_blocked_ = false;
+    }
 
     if (op_ == Op::None) {
         if (speed < 1e-6 || phase_ != Phase::Ready || fw_state_ != "Idle") return;
@@ -186,14 +238,14 @@ void FirmwarePlannedPath::pumpJog(Clock::time_point now) {
         for (size_t a = 0; a < 4; ++a) jog_dir_[a] = jog_vel_[a] / speed;
         jog_speed_ = speed;
         jog_sent_ = 0.0;
+        jog_sent_axis_ = {};
         jog_start_ = fb_.machine_pos_mm;
         jog_cancelling_ = false;
     }
     if (op_ != Op::JogContinuous) return;
 
     if (jog_cancelling_) {
-        if (fw_state_ == "Idle" && now - jog_cancel_at_ > std::chrono::milliseconds(120) && status_since_ack_ &&
-            last_status_ > jog_cancel_at_) {
+        if (jogCancelled(now)) {
             op_ = Op::None;
             jog_cancelling_ = false;
             PathEvent e;
@@ -203,21 +255,25 @@ void FirmwarePlannedPath::pumpJog(Clock::time_point now) {
         return;
     }
     if (speed < 1e-6) {
-        protocol_.realtime(Realtime::JogCancel);
-        jog_cancelling_ = true;
-        jog_cancel_at_ = now;
+        cancelJog(now);
         return;
     }
-    double dot = 0.0;
-    for (size_t a = 0; a < 4; ++a) dot += (jog_vel_[a] / speed) * jog_dir_[a];
-    if (dot < 0.999) {
-        // New direction: stop, then start again with the new vector
-        protocol_.realtime(Realtime::JogCancel);
-        jog_cancelling_ = true;
-        jog_cancel_at_ = now;
+    if (same_way < 0.999) {
+        // New direction: stop, then start again with the new vector (the core sets the velocity every tick)
+        cancelJog(now);
         return;
     }
     jog_speed_ = speed;
+    if (jog_blocked_) {
+        // The lines before the refused one run to their end
+        if (protocol_.unacknowledged() == 0 && status_since_ack_ && fw_state_ == "Idle") {
+            op_ = Op::None;
+            PathEvent e;
+            e.kind = PathEvent::Kind::JogStopped;
+            emit(e);
+        }
+        return;
+    }
 
     // Lead = distance sent minus distance travelled (extrapolated between status reports)
     double travelled = 0.0;
@@ -236,12 +292,17 @@ void FirmwarePlannedPath::pumpJog(Clock::time_point now) {
     const double chunk = std::max(0.01, speed * kJogChunkTime_s);
     int sent_now = 0;
     while (jog_sent_ - travelled < lead_target && sent_now < 4 && protocol_.unacknowledged() < 6) {
+        // The board gets three decimals: what rounding leaves over goes into the next line. Counting the unrounded
+        // length instead made slow jogs run dry after a while.
         std::array<double, 4> d{};
-        for (size_t a = 0; a < 4; ++a) d[a] = jog_dir_[a] * chunk;
+        for (size_t a = 0; a < 4; ++a) {
+            d[a] = std::round((jog_dir_[a] * (jog_sent_ + chunk) - jog_sent_axis_[a]) * 1000.0) / 1000.0;
+        }
         const std::string line = GcodeEmitter::jogLine(d, speed * 60.0, std::clamp<int>(fw_.axis_count, 3, 4));
         if (!protocol_.canSend(line.size())) break;
         if (protocol_.sendLine(line) == 0) break;
         jog_sent_ += chunk;
+        for (size_t a = 0; a < 4; ++a) jog_sent_axis_[a] += d[a];
         ++sent_now;
     }
 }
@@ -252,12 +313,13 @@ void FirmwarePlannedPath::pumpJog(Clock::time_point now) {
 void FirmwarePlannedPath::hold() {
     if (!isOpen()) return;
     if (op_ == Op::JogContinuous || op_ == Op::JogStep) {
-        protocol_.realtime(Realtime::JogCancel);
-        jog_vel_ = {};
+        cancelJog(Clock::now());
         return;
     }
     protocol_.realtime(Realtime::FeedHold, fw_.top_bit_realtime);
     job_held_ = true;
+    hold_at_ = Clock::now();
+    hold_hung_told_ = false;
 }
 
 void FirmwarePlannedPath::resume() {
@@ -266,14 +328,31 @@ void FirmwarePlannedPath::resume() {
     job_held_ = false;
 }
 
+// A homing board ignores the feed hold, and GRBL 1.1 does not even report its state: only a reset stops it
+void FirmwarePlannedPath::stopHoming(Clock::time_point now) {
+    script_.clear();
+    script_waiting_ = false;
+    deferred_ = nullptr;
+    protocol_.forgetUnacknowledged();
+    fb_.homed = {};
+    stop_prev_op_ = Op::Homing;
+    stop_from_job_ = false;
+    op_ = Op::Stopping;
+    stop_phase_ = StopPhase::ResetWait;
+    stop_deadline_ = now + kResetTimeout;
+    softReset(now);
+}
+
 void FirmwarePlannedPath::stop() {
-    if (!isOpen() || op_ == Op::None || op_ == Op::Stopping || op_ == Op::Script) return;
+    if (!isOpen()) return;
     const auto now = Clock::now();
+    if (op_ == Op::Homing || (op_ == Op::Script && script_waiting_ && script_current_.quiet)) { // Or $H in the console
+        stopHoming(now);
+        return;
+    }
+    if (op_ == Op::None || op_ == Op::Stopping || op_ == Op::Script || op_ == Op::Recovering) return;
     if (op_ == Op::JogContinuous || op_ == Op::JogStep) {
-        protocol_.realtime(Realtime::JogCancel);
-        jog_vel_ = {};
-        jog_cancelling_ = true;
-        jog_cancel_at_ = now;
+        cancelJog(now);
         return;
     }
     if (op_ == Op::Job && job_phase_ == JobPhase::SyncWait) {
@@ -292,6 +371,7 @@ void FirmwarePlannedPath::stop() {
     protocol_.realtime(Realtime::FeedHold, fw_.top_bit_realtime);
     op_ = Op::Stopping;
     stop_phase_ = StopPhase::HoldWait;
+    stop_hold_at_ = now;
     stop_deadline_ = now + kHoldTimeout;
     script_.clear();
     script_waiting_ = false;
@@ -319,7 +399,7 @@ void FirmwarePlannedPath::setSpindleOverride(float pct) {
 
 void FirmwarePlannedPath::setRapidOverride(float pct) {
     const int r = pct >= 75.0f ? 100 : (pct >= 37.5f ? 50 : 25);
-    if (r != ov_rapid_target_) {
+    if (r != ov_rapid_target_ || r != fb_.ov_rapid) {
         ov_rapid_target_ = r;
         ov_rapid_dirty_ = true;
     }
@@ -349,6 +429,7 @@ void FirmwarePlannedPath::pumpOverrides() {
          Realtime::SpindleOvMinus10, Realtime::SpindleOvPlus1, Realtime::SpindleOvMinus1);
     if (ov_rapid_dirty_) {
         ov_rapid_dirty_ = false;
+        ov_rapid_sent_at_ = Clock::now();
         protocol_.realtime(ov_rapid_target_ == 100 ? Realtime::RapidOv100
                            : ov_rapid_target_ == 50 ? Realtime::RapidOv50 : Realtime::RapidOv25);
     }

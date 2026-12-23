@@ -1,0 +1,36 @@
+# MDI: send single commands
+keywords: mdi manual data input type command enter history up down send g-code console last macro m100
+
+With MDI you type one line of G-code and the machine executes it at once.
+
+image: program_mdi.png
+@ 325,7,309,26 | left top 4 | Command | Type here, for example `G0 X0 Y0`.
+@ 641,7,95,26 | right bottom 4 | Send | Or press `Enter`.
+@ 739,10,171,20 | right | Last command | What was sent last.
+
+## Without the mouse
+
++ Press `Enter`. The cursor goes into the field.
++ Type the command.
++ Press `Enter` again. The command is sent and the field is left, so the jog keys work at once.
+
+= `Up` / `Down` in the field | Bring back the commands sent since the start of the application
+= `Enter` in an empty field | Leaves the field
+
+## Examples
+
+= `G0 X0 Y0` | Rapid move to the work zero
+= `G91 G1 Z-1 F100` | 1 mm down at 100 mm/min, from where the tool is
+= `G53 G0 Z0` | Z to the machine zero, with a homed machine
+= `M3 S12000` and `M5` | Spindle on with 12000 RPM, spindle off
+= `G10 L20 P1 X0` | Makes the present X position the zero of G54
+= `M100` | Runs the script `scripts/macros/M100.lua`
+
+## Good to know
+
+- A command that is refused stays in the field, with the reason next to it, so that you can correct it.
+- G92 changes the active work offset for good here. In a program it only counts for that program.
+
+warning: The command is executed immediately. Look at the numbers once more before you press `Enter`.
+
+see: program/panel, program/gcodes, program/mcodes

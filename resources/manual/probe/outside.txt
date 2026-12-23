@@ -1,0 +1,34 @@
+# Probe outside edges
+keywords: probe outside edge corner xy clearance around zero left right top bottom workpiece edge finder 3d probe
+
+Finds the edge of a workpiece from outside and sets the work zero there. Seen from above, as you stand in front of the machine.
+
+image: probe_outside.png
+@ 94,6,86,32 | left top 4 | Outside | The tab for edges you reach from outside.
+@ 108,204,22,22 | left dot | Left edge | The probe moves right. Sets **X 0**.
+@ 320,204,22,22 | right dot | Right edge | The probe moves left. Sets **X 0**.
+@ 214,98,22,22 | right dot top 4 | Rear edge | The probe moves to the front. Sets **Y 0**.
+@ 214,310,22,22 | left dot bottom 5 | Front edge | The probe moves to the rear. Sets **Y 0**.
+@ 320,98,22,22 | right dot | Corners | X first, then round the corner, then Y.
+
+## Find one edge
+
++ Jog the probe outside, in front of the edge, about 5 to 10 mm away.
++ Lower Z until the tip is a few millimetres below the upper side of the workpiece.
++ Click the orange dot of this edge.
+
+The probe drives to the edge, goes back a little and touches a second time slowly. Then the zero is set. The radius of the tip is taken into account.
+
+## Find a corner
+
++ Jog the probe to the **left** or **right** side of the workpiece, close to the corner: at most **XY Clearance** (10 mm) from it, measured along Y.
++ Lower Z until the tip is a few millimetres below the upper side of the workpiece.
++ Click the orange dot of this corner.
+
+The probe touches the side for X, drives around the corner, and touches the front or rear edge for Y. Z does not move.
+
+note: The way around the corner must be free: about 25 mm beside the workpiece and in front of or behind it, no clamps. When the probe touches something on this way, it stops with a message.
+
+warning: The probe moves at most **Max Search Travel**. When it finds nothing on the way it stops with a message. Check **Probe Tip Diameter** before the first use: a wrong value shifts the zero.
+
+see: probe/settings, probe/inside, probe/center, offsets/cards

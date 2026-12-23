@@ -7,6 +7,7 @@
 #include "ui_common/corner_settings.h"
 #include "ui_common/gantry_slave_combo.h"
 #include "ui_common/program_start_settings.h"
+#include "ui_common/steps_calibration_card.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,178 @@
 #include <string>
 
 namespace rnr::ui {
+
+namespace {
+
+// Squaring a dual-motor gantry on homing. Shown while A follows another axis. The A home switch is set here as well:
+// BreakoutCut has no card for the A axis.
+bool renderGantrySquareCard(core::MachineConfig& cfg, const core::TelemetrySnapshot& telemetry) {
+    const int master = cfg.gantryMasterAxis();
+    if (master < 0) return false;
+    const char* m_name = (master == 0) ? "X" : (master == 1) ? "Y" : "Z";
+    bool changed = false;
+    ImGui::BeginChild("##GantrySquareCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::TextColored(theme::pal().heading, "DUAL-MOTOR GANTRY (%s + A)", m_name);
+    ImGui::Spacing();
+    if (ImGui::Checkbox("Square the gantry when homing", &cfg.gantry_square)) changed = true;
+    ImGui::PushTextWrapPos(0.0f);
+    if (!cfg.gantry_square) {
+        ImGui::TextDisabled("Off: both motors move together and stop at the %s home switch.", m_name);
+    } else {
+        ImGui::TextDisabled("Each motor stops at its own home switch: %s at the switch of the %s motor, A at the switch of "
+                            "the A motor. The gantry is as square as the two switches are placed.", m_name, m_name);
+    }
+    ImGui::PopTextWrapPos();
+    if (cfg.gantry_square) {
+        ImGui::Spacing();
+        auto pinRow = [&](const char* label, const char* invert_label, core::AxisConfig& ax) {
+            int pin = ax.home_pin;
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::SliderInt(label, &pin, 0, 12)) {
+                ax.home_pin = static_cast<uint8_t>(pin);
+                changed = true;
+            }
+            ui::sameLineIfFits(ui::checkboxWidth(invert_label));
+            if (ImGui::Checkbox(invert_label, &ax.home_invert)) changed = true;
+        };
+        char label[48];
+        std::snprintf(label, sizeof(label), "%s Home Pin (0=Off)##SqM", m_name);
+        pinRow(label, "Active Low##SqM", cfg.axes[static_cast<size_t>(master)]);
+        pinRow("A Home Pin (0=Off)##SqA", "Active Low##SqA", cfg.axes[3]);
+
+        const bool imperial = cfg.linear_units == core::LinearUnits::Imperial;
+        const double k = imperial ? 1.0 / 25.4 : 1.0;
+        float max_corr = static_cast<float>(cfg.gantry_square_max_mm * k);
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::InputFloat(imperial ? "Max Correction (in)" : "Max Correction (mm)", &max_corr, imperial ? 0.02f : 0.5f,
+                              imperial ? 0.1f : 2.0f, imperial ? "%.3f" : "%.1f")) {
+            cfg.gantry_square_max_mm = std::clamp(static_cast<double>(max_corr) / k, core::MachineConfig::kMinGantrySquareMm,
+                                                  core::MachineConfig::kMaxGantrySquareMm);
+            changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("How far one motor may move alone to reach its switch. Homing stops with a message beyond\n"
+                              "that: it protects the gantry when a switch or its cable fails.");
+        }
+        ImGui::PushTextWrapPos(0.0f);
+        if (!cfg.gantrySquareSwitchesSet()) {
+            ImGui::TextColored(theme::pal().text_warn, "Homing %s is refused until %s and A have a home pin each, on different "
+                               "inputs.", m_name, m_name);
+        } else if (telemetry.gantry_squared) {
+            const double c = telemetry.gantry_square_correction_mm;
+            if (std::abs(c) < 0.05) {
+                ImGui::TextColored(theme::pal().text_ok, "Last homing: both switches triggered together.");
+            } else {
+                ImGui::TextColored(theme::pal().text_ok, imperial ? "Last homing: the %s motor moved %.3f in further than the other."
+                                                                  : "Last homing: the %s motor moved %.1f mm further than the other.",
+                                   c > 0.0 ? "A" : m_name, std::abs(c) * k);
+            }
+        }
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::EndChild();
+    ImGui::Spacing();
+    return changed;
+}
+
+// End stop check: homing stays locked until each switch was pressed once and only its own input reacted
+void renderEndStopCheckCard(const SettingsSectionContext& ctx, const core::TelemetrySnapshot& telemetry) {
+    auto& controller = ctx.controller;
+    const auto st = controller.getSwitchCheck();
+    // Checks are part of the machine settings: save them as they are made
+    static uint64_t saved_revision = controller.getConfigShared()->switch_check_revision;
+    if (const uint64_t rev = controller.getConfigShared()->switch_check_revision; rev != saved_revision) {
+        saved_revision = rev;
+        if (ctx.mark_dirty) ctx.mark_dirty();
+    }
+    ImGui::BeginChild("##EndStopCheckCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::TextColored(theme::pal().heading, "END STOP CHECK");
+    ImGui::Spacing();
+    size_t done = 0;
+    for (const auto& it : st.items) done += it.checked ? 1 : 0;
+    const bool all_done = !st.items.empty() && done == st.items.size();
+
+    ImGui::PushTextWrapPos(0.0f);
+    if (st.items.empty()) {
+        ImGui::TextDisabled("No home or limit switch inputs are configured. Homing needs a home pin for each axis.");
+    } else if (telemetry.simulator_mode) {
+        ImGui::TextDisabled("Not needed in the simulator. On the machine, homing is locked until every switch below was checked.");
+    } else if (all_done) {
+        ImGui::TextColored(theme::pal().text_ok, "Every end stop was checked: homing is unlocked.");
+    } else if (!st.active) {
+        ImGui::TextColored(theme::pal().text_warn, "Homing is locked until every end stop was checked (%zu of %zu done).",
+                           done, st.items.size());
+        ImGui::TextDisabled("You press each switch by hand when asked. The machine is put in E-stop first, so nothing can move.");
+    }
+    ImGui::PopTextWrapPos();
+
+    if (!st.items.empty()) {
+        ImGui::Spacing();
+        if (ImGui::BeginTable("##EndStops", 3, ImGuiTableFlags_SizingStretchProp)) {
+            for (size_t i = 0; i < st.items.size(); ++i) {
+                const auto& it = st.items[i];
+                const bool now = st.active && st.current == i;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (now) ImGui::TextColored(theme::pal().text_info, "> %s", it.label.c_str());
+                else ImGui::Text("%s", it.label.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", it.input.c_str());
+                ImGui::TableNextColumn();
+                if (it.checked) ImGui::TextColored(theme::pal().text_ok, "works");
+                else if (now) ImGui::TextColored(theme::pal().text_info, "checking");
+                else ImGui::TextColored(theme::pal().text_warn, "not checked");
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    ImGui::PushTextWrapPos(0.0f);
+    if (st.active && st.current < st.items.size()) {
+        const auto& it = st.items[st.current];
+        ImGui::Spacing();
+        switch (st.phase) {
+            case core::SwitchCheckPhase::WaitReleased:
+                ImGui::TextColored(theme::pal().text_warn, "%s (%s) reads as pressed. Release it. If nothing presses it, the "
+                                   "Active Low setting is wrong or the wire is broken.", it.label.c_str(), it.input.c_str());
+                break;
+            case core::SwitchCheckPhase::WaitPressed:
+                ImGui::TextColored(theme::pal().text_info, "Press the %s switch now (%s).", it.label.c_str(), it.input.c_str());
+                break;
+            case core::SwitchCheckPhase::WaitFreed:
+                ImGui::TextColored(theme::pal().text_ok, "%s reacts. Release it again.", it.label.c_str());
+                break;
+            case core::SwitchCheckPhase::None: break;
+        }
+    }
+    if (!st.notice.empty()) {
+        ImGui::TextColored(st.active ? theme::pal().text_warn : theme::pal().text_muted, "%s", st.notice.c_str());
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+
+    if (st.active) {
+        if (ImGui::Button("CANCEL CHECK", ImVec2(-1.0f, 32.0f))) controller.cancelSwitchCheck();
+    } else if (!st.items.empty()) {
+        ImGui::BeginDisabled(telemetry.simulator_mode || !telemetry.usb_connected);
+        if (all_done) {
+            if (ImGui::Button("CHECK AGAIN", ImVec2(-1.0f, 32.0f))) controller.startSwitchCheck(true);
+        } else if (ImGui::Button("START END STOP CHECK", ImVec2(-1.0f, 32.0f))) {
+            controller.startSwitchCheck(false);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (telemetry.simulator_mode || !telemetry.usb_connected) ImGui::SetTooltip("Connect the machine first");
+            else if (all_done) ImGui::SetTooltip("Locks homing until every switch was checked again");
+        }
+    }
+    ImGui::EndChild();
+    ImGui::Spacing();
+}
+
+} // namespace
 
 void renderLimitsHomingSection(const SettingsSectionContext& ctx) {
     auto& controller = ctx.controller;
@@ -32,6 +205,8 @@ void renderLimitsHomingSection(const SettingsSectionContext& ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 6.0f));
+
+    renderEndStopCheckCard(ctx, controller.getTelemetry());
 
     if (host_board) {
     // HARDWARE E-STOP INPUT PIN
@@ -107,6 +282,7 @@ void renderLimitsHomingSection(const SettingsSectionContext& ctx) {
         ui::renderNotUsedByBoardNote("Limit switches, homing speeds, pull-off and soft limits", board_caps);
     } else {
     const char* ax_names[4] = {"X AXIS LIMITS & HOMING", "Y AXIS LIMITS & HOMING", "Z AXIS LIMITS & HOMING", "A AXIS LIMITS & HOMING"};
+    if (renderGantrySquareCard(cfg, controller.getTelemetry())) changed = true;
     const char* card_ids[4] = {"##LimitsXCard", "##LimitsYCard", "##LimitsZCard", "##LimitsACard"};
     for (int a = 0; a < ctx.axis_count; ++a) {
         ImGui::PushID(100 + a);
@@ -393,6 +569,8 @@ void renderMotorsSection(const SettingsSectionContext& ctx) {
         steps_mult = 25.4;
         accel_mult = 1.0 / 25.4;
     }
+
+    renderStepsCalibrationCard(ctx);
 
     const char* ax_names[4] = {"X AXIS MOTOR TUNING", "Y AXIS MOTOR TUNING", "Z AXIS MOTOR TUNING", "A AXIS MOTOR TUNING"};
     const char* motor_card_ids[4] = {"##MotorXCard", "##MotorYCard", "##MotorZCard", "##MotorACard"};

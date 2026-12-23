@@ -21,6 +21,7 @@ class ScriptRunner;
 namespace rnr::core {
 
 class IMotionBackend;
+enum class JobStartMode : uint8_t;
 class SliceBackend;
 class FirmwareBackend;
 
@@ -88,6 +89,7 @@ public:
     void frameBoundingBox() override;
     void setAirAssist(bool enabled) override;
     void setRedPointer(bool enabled) override;
+    void zeroWorkAtRedDot() override;
 
     void setHuanyangVfdConfig(const HuanyangVfdConfig& config) override;
     HuanyangVfdConfig getHuanyangVfdConfig() const override;
@@ -99,6 +101,9 @@ public:
     void homeAllAxes() override;
     void homeAxisBuiltIn(core::Axis axis) override { homeAxis(axis); }
     void homeAllAxesBuiltIn() override;
+    bool startSwitchCheck(bool all) override;
+    void cancelSwitchCheck() override;
+    SwitchCheckStatus getSwitchCheck() const override;
     void probeAxis(core::Axis axis, double max_travel_mm, double feed_mm_min) override;
     void probeZWithToolSetter() override;
     void probeWorkAxisEdge(core::Axis axis, bool positive_dir) override;
@@ -188,7 +193,7 @@ private:
     void closeFirmwarePathLocked();
     bool probeInputMissingLocked() const noexcept;
     // Safe approach moves before a job starts (shared by the slice planner and firmware boards)
-    std::vector<ToolpathSegment> buildJobPrefixLocked(size_t start_from_segment, bool resume_in_place,
+    std::vector<ToolpathSegment> buildJobPrefixLocked(size_t start_from_segment, JobStartMode mode,
                                                       size_t& program_first, std::array<double, 4>& plan_start);
     void updateSpindleLocked(bool gcode_running);
     // Spindle speed: the range without a VFD is 0..kDefaultSpindleMaxRpm
@@ -242,6 +247,11 @@ private:
     // Work frame & tool length offsets
     double activeTloLocked() const noexcept;
     void refreshWorkFrameLocked();
+    // Dual-Motor Gantry (RNR): the slaved A motor has no position of its own. Its position, offsets, velocity and
+    // homed state are always those of its master axis. Does nothing while A is an independent axis.
+    void syncSlavedAxisLocked();
+    void syncSlavedOffsetsLocked();
+    bool refuseSlavedAxisLocked(size_t axis, const char* what);
     double wcsOffsetForLocked(size_t axis, double work_value) const;
     void setActiveWcsAxisLocked(size_t axis, double wcs_offset);
     void updateActiveToolLengthLocked();
@@ -263,11 +273,42 @@ private:
     // axis < 0: all axes (Z, Y, X). Never runs the home script.
     void startBuiltInHomingLocked(int axis);
 
+    // End stop check (machine_controller_switch_check.cpp)
+    enum : uint8_t { kSwHome = 1, kSwLimitMinus = 2, kSwLimitPlus = 4 };
+    struct SwitchDef {
+        size_t  axis = 0;
+        uint8_t functions = 0;   // kSw... bits this switch has on the RNR board
+        uint8_t pin = 0;         // IN1..IN12 (RNR)
+        bool    invert = false;
+        char    letter = 0;      // GRBL-family: the axis letter in the board's status report
+        bool operator==(const SwitchDef&) const = default;
+    };
+    struct SwitchCheckRun {
+        bool             active = false;
+        SwitchDef        current;
+        SwitchCheckPhase phase = SwitchCheckPhase::None;
+        std::chrono::steady_clock::time_point since{};
+        // Hard limits on: GRBL stops answering at the alarm until it is reset (0 = no reset due)
+        std::chrono::steady_clock::time_point reset_board_at{};
+        uint32_t         baseline = 0; // The other inputs when the switch was asked for
+        std::string      notice;
+    } switch_check_;
+    std::vector<SwitchDef> switchListLocked() const;
+    std::string firmwareSwitchKeyLocked() const;
+    bool switchCheckedLocked(const SwitchDef& d) const;
+    void setSwitchCheckedLocked(const SwitchDef& d, bool checked);
+    static std::string switchLabel(const SwitchDef& d);
+    static std::string switchInput(const SwitchDef& d);
+    std::string homingBlockedLocked(int axis) const; // Why homing is refused (axis < 0: all axes), empty = possible
+    void nextSwitchLocked();
+    void endSwitchCheckLocked(const std::string& notice);
+    void tickSwitchCheckLocked();
+
     // Probing
     // `sim_contact_work`: simulator only - work coordinate where the emulated contact happens
     bool beginProbeMoveLocked(core::Axis axis, double signed_travel_mm, double feed_mm_min,
                               const double* sim_contact_work = nullptr);
-    void onProbeMoveFinishedLocked(bool hit);
+    void onProbeMoveFinishedLocked(bool hit, const char* why = nullptr); // why: another reason than "no contact"
     void continueHoleCenterLocked();
 
     mutable std::mutex mutex_;
@@ -331,7 +372,31 @@ private:
         HoleCenterXY,
         Raw,            // G38.2-style: stop on contact, record position, no offsets / retract
         ToolLength,     // Tool setter measurement for the tool table
+        PierceTouchOff, // Plasma job: find the sheet before the torch fires
     };
+    // Plasma "Touch off before each pierce": the backend stops the job where the torch would go on and calls
+    // beginPierceTouchOffLocked(); after the contact the job goes on from that segment (JobStartMode::AfterTouchOff)
+    struct PierceTouchOffState {
+        size_t segment         = 0;     // First segment with the torch on
+        double pierce_work_z   = 0.0;   // The program's height there, in the segment's WCS
+        double return_plan_z   = 0.0;   // The same height above the sheet just found, in the planning frame
+        bool   pierce_delay    = false; // Started in the middle of a cut: the program itself has no pierce delay here
+        bool   pause_requested = false, stop_requested = false; // Pressed while searching
+    } touch_off_;
+    bool job_pierce_ready_  = false; // The job being started may fire its torch without a touch-off first
+    bool resume_after_stop_ = false; // This Cycle Start continues after M0 / M1
+    bool plasmaModeLocked() const noexcept { return !config_.is_mill && config_.operation_mode == OperationMode::Plasma; }
+    bool touchOffBeforePierceLocked() const noexcept {
+        return config_.probe.touch_off_before_pierce && plasmaModeLocked() && !telemetry_.dry_run_mode;
+    }
+    bool pierceTouchOffActiveLocked() const noexcept {
+        return active_probe_mode_ == ProbeMode::PierceTouchOff && telemetry_.state == ControllerState::Probing;
+    }
+    // The machine rests at the pierce point; machine_z is the commanded height. approach: the point comes from the
+    // approach moves of a start in the middle of the program
+    void beginPierceTouchOffLocked(size_t segment, double machine_z, bool approach);
+    void finishPierceTouchOffLocked(bool hit, double contact_machine_z, const char* why);
+    void failPierceTouchOffLocked(const std::string& why);
     uint16_t measuring_tool_       = 0;
     double   tool_ref_contact_z_   = 0.0;   // Machine Z where the reference tool touched the setter
     bool     tool_ref_contact_valid_ = false;
@@ -361,7 +426,7 @@ private:
     double   pulse_timer_s_            = 0.0;
     double   pulse_duration_s_         = 0.05;
     float    pulse_power_pct_          = 10.0f;
-    double   air_postflow_timer_s_     = 0.0;
+    Clock::time_point air_off_at_{};            // RNR board, auto air assist: the air goes off then (zero: it is not on by itself)
     uint16_t last_sent_laser_pwm_duty_ = 0xFFFF;
 
     std::atomic<bool> running_thread_{false};

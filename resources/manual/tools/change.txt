@@ -1,0 +1,29 @@
+# Tool Change
+keywords: tool change m6 mode manual automatic atc toolchanger ignore safe z retract park position xy resume wait stop spindle
+
+What the machine does when a program asks for another tool (M6).
+
+image: tools_change.png
+@ 11,53,107,23 | left | Active tool | The tool that is in the spindle.
+@ 117,53,191,23 | right top 4 | Mode | Short form of the choice below.
+@ 8,87,369,29 | left | M6 mode | Manual, automatic or ignore.
+@ 8,123,222,29 | right top 4 | Safe Z | Z goes up to this height first.
+@ 8,159,302,29 | left | Park position | Ticked: X and Y drive to a fixed place.
+@ 8,195,434,29 | right | Park X and Y | That place, in machine coordinates.
+
+## The three modes
+
+= Manual Toolchange | The spindle stops, Z goes up, the program waits for you. The right choice for most machines.
+= Auto Toolchanger (ATC) | For a machine with a tool changer. **ATC Change Time** is the time one change takes. The script `scripts/mill/m6.lua` must be adapted to your changer.
+= Ignore M6 | The program goes on without stopping. Only for programs with one tool.
+
+## Good to know
+
+- **Safe Z** counts from the work zero. Choose it higher than all clamps.
+- For the park position home the machine first: machine coordinates are only right after homing.
+- **GO TO ZERO** uses the same safe height.
+- While the program waits, the first line shows the tool to insert and a button to go on.
+
+warning: With **Ignore M6** a program with several tools goes on with the wrong tool in the spindle.
+
+see: program/toolchange, tools/table, program/scripts

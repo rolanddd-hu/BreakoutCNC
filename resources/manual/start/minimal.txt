@@ -1,0 +1,23 @@
+# Minimal layout
+keywords: minimal layout simple view operator hide settings larger toolpath full
+
+**MINIMAL** in the title bar leaves only what you need while a job runs. The toolpath view and the program get the room.
+
+image: start_minimal.png
+@ 3,22,162,174 | left | Position | Without machine position and speed.
+@ 3,202,162,210 | left | Jog | Works as in the full layout.
+@ 3,458,162,55 | left | Status, start, stop | Always in the same place.
+@ 452,2,64,12 | right top 4 | Layout | **FULL** brings everything back.
+@ 170,19,787,316 | right | Toolpath view | Wider than in the full layout.
+@ 170,340,787,173 | right | Program | All buttons and the MDI line stay.
+@ 3,517,954,20 | right | Outputs and inputs | The same strip as before.
+
+## What is hidden
+
+- The whole settings column
+- The **Scripts & Macros** panel
+- The machine position (**MPos**) and the speed of each axis
+
+Nothing is switched off by the change: settings, overrides and offsets stay as they are. The application remembers the layout for the next start.
+
+see: start/window, start/titlebar

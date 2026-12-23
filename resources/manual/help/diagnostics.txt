@@ -1,0 +1,29 @@
+# Report a problem
+keywords: diagnostics report bug issue github copy clipboard f12 performance fps version support
+
+The diagnostics report collects what is needed to understand a problem.
+
+image: help_diagnostics.png
+@ 444,249,104,32 | left top 4 | Diagnostics | In the bottom right corner. Tick it to open the report.
+@ 5,78,545,100 | right | State | Board, important settings, program and the last fault.
+@ 8,192,136,32 | left | Copy | Then paste it into your message.
+@ 528,4,26,24 | right | Close | 
+
+## What is in it
+
+- Version, operating system, graphics card and size of the window
+- Board, state, a few settings and the last fault
+- **Not** in it: names of folders and files, serial numbers
+
+## Write a good report
+
++ Tick **Diagnostics** while the problem is visible, or directly afterwards.
++ Press **Copy to clipboard**.
++ Open a new issue on the GitHub page of BreakoutCNC and paste the report.
++ Write what you did, what you expected and what happened. Add the G-code program when the problem belongs to it.
+
+## Slow or jerky?
+
+`F12` shows a small window with times: how long a picture takes and what needs most of it. Add these numbers to your report.
+
+see: help/trouble, connection/console

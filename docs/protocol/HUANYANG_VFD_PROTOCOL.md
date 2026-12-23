@@ -104,7 +104,10 @@ Format: `[Slave] [0x01] [0x03] [PD_Index] [0x00] [0x00] [CRC_Lo] [CRC_Hi]` (8 by
 Echoes slave address, function code, length, and acknowledge data, followed by 2-byte CRC.
 
 ### 4.2 Response to Read Status (0x04)
-Format: `[Slave] [0x04] [Length] [Data_High] [Data_Low] [CRC_Lo] [CRC_Hi]` (6 to 8 bytes)
+Format: `[Slave] [0x04] [0x03] [Parameter_Code] [Data_High] [Data_Low] [CRC_Lo] [CRC_Hi]` (8 bytes total)
+
+The reply echoes the requested parameter code before the value, so the value is in bytes 4 and 5. The Mach3 plugin,
+LinuxCNC (`hy_comm.c`) and grblHAL (`huanyang.c`) all read it there. Reading it as a 7-byte reply fails the CRC check.
 - For `0x03` (RPM): Returns 16-bit big-endian actual spindle RPM.
 - For `0x01` (Out_F): Returns 16-bit big-endian actual output frequency $\times 100$.
 - For `0x02` (Out_A): Returns 16-bit big-endian actual output current $\times 10$.

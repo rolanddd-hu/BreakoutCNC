@@ -27,6 +27,10 @@ void MachineController::homeAllAxes() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (config_.scripting.enabled && config_.scripting.home_script_enabled && script_runner_) {
         if (!readyForCommandLocked(false, "Homing")) return;
+        if (const std::string why = homingBlockedLocked(-1); !why.empty()) {
+            telemetry_.active_fault_message = "Homing is locked: " + why;
+            return;
+        }
         const std::string resolved = scripting::resolveScriptPath(config_.scripting.home_script_path);
         if (resolved.empty()) {
             telemetry_.active_fault_message = "Homing rejected: home script " + config_.scripting.home_script_path + " not found";
@@ -46,6 +50,11 @@ void MachineController::homeAllAxesBuiltIn() {
 
 void MachineController::startBuiltInHomingLocked(int axis) {
     if (!readyForCommandLocked(false, "Homing")) return;
+    if (axis >= 0 && refuseSlavedAxisLocked(static_cast<size_t>(axis), "Homing rejected")) return;
+    if (const std::string why = homingBlockedLocked(axis); !why.empty()) {
+        telemetry_.active_fault_message = "Homing is locked: " + why;
+        return;
+    }
     motionLocked().startHoming(axis);
 }
 
@@ -86,7 +95,7 @@ bool MachineController::beginProbeMoveLocked(core::Axis axis, double signed_trav
     return true;
 }
 
-void MachineController::onProbeMoveFinishedLocked(bool hit) {
+void MachineController::onProbeMoveFinishedLocked(bool hit, const char* why) {
     const std::array<double, 4> contact_m = probe_contact_captured_ ? probe_contact_machine_ : telemetry_.machine_pos_mm;
     std::array<double, 4> contact_w{};
     for (size_t a = 0; a < 4; ++a) contact_w[a] = contact_m[a] - telemetry_.work_offset_mm[a];
@@ -100,23 +109,29 @@ void MachineController::onProbeMoveFinishedLocked(bool hit) {
         setActiveWcsAxisLocked(a, offset - (a == 2 ? activeTloLocked() : 0.0));
     };
 
+    if (active_probe_mode_ == ProbeMode::PierceTouchOff) {
+        finishPierceTouchOffLocked(hit, contact_m[2], why);
+        return;
+    }
     if (active_probe_mode_ == ProbeMode::Raw) {
         // G38.2-style: just report. Contact is still made at this point (no retract yet).
         active_probe_mode_ = ProbeMode::None;
         telemetry_.state = probe_return_state_;
+        if (why) telemetry_.active_fault_message = std::string("Probing failed: ") + why;
         return;
     }
     if (!hit) {
         active_probe_mode_ = ProbeMode::None;
-        telemetry_.active_fault_message = "Probing failed: no probe contact within the search distance";
+        telemetry_.active_fault_message = std::string("Probing failed: ") + (why ? why : "no probe contact within the search distance");
         telemetry_.state = restStateLocked();
         return;
     }
 
     switch (active_probe_mode_) {
         case ProbeMode::FloatingHeadZ: {
-            // Zero Work Z at plate contact and retract to pierce height
-            setAxisOffset(2, contact_m[2]);
+            // The tip rests on the plate while Z travels on until the switch trips: the surface is that travel above
+            // the trip point. Work Z 0 = surface, then go to pierce height.
+            setAxisOffset(2, contact_m[2] + config_.probe.floating_head_travel_mm);
             active_probe_mode_ = ProbeMode::None;
             std::array<double, 4> end_w = telemetry_.work_pos_mm;
             end_w[2] = kFloatingHeadPierceHeightMm;
@@ -176,6 +191,121 @@ void MachineController::onProbeMoveFinishedLocked(bool hit) {
             telemetry_.state = restStateLocked();
             break;
     }
+}
+
+// ============================================================================
+// Plasma: touch-off before each pierce
+// ============================================================================
+void MachineController::beginPierceTouchOffLocked(size_t segment, double machine_z, bool approach) {
+    if (segment >= program_->segments.size()) return;
+    const auto& seg = program_->segments[segment];
+    // The torch is already off here (the program switched it off, or it was never lit); make sure of it
+    manual_spindle_requested_      = false;
+    telemetry_.torch_or_spindle_on = false;
+    if ((telemetry_.outputs_bitmask & core::OutputBit::OUT1_TorchOrSpindle) != 0) {
+        telemetry_.outputs_bitmask &= ~core::OutputBit::OUT1_TorchOrSpindle;
+        if (outputsLiveLocked()) setBoardOutputsLocked(telemetry_.outputs_bitmask, config_.limit_override);
+    }
+    telemetry_.axis_vel_mm_min           = {0.0, 0.0, 0.0, 0.0};
+    telemetry_.active_segment_index      = segment; // Cycle Start after a hold or a failed search starts here again
+    telemetry_.active_gcode_line_index   = seg.gcode_line;
+    telemetry_.segment_progress_0_to_1   = 0.0f;
+
+    const size_t ws = std::min<size_t>(seg.workspace_index, 5);
+    const double frame_z = telemetry_.workspace_offsets_mm[ws][2] + planner::TrajectoryPlanner::toolLengthFor(seg, job_frame_);
+    touch_off_ = {};
+    touch_off_.segment       = segment;
+    touch_off_.pierce_work_z = machine_z - frame_z;
+    touch_off_.pierce_delay  = approach;
+    char buf[200];
+    if (touch_off_.pierce_work_z < ProbeConfig::kMinPierceHeightMm) {
+        std::snprintf(buf, sizeof(buf), "the program pierces at Z %.2f, which is not above the sheet (Z 0)", touch_off_.pierce_work_z);
+        failPierceTouchOffLocked(buf);
+        return;
+    }
+    if (telemetry_.probe_contact_active) {
+        failPierceTouchOffLocked("the sensor is already active above the sheet");
+        return;
+    }
+
+    // Not below the end of the Z axis
+    double search = touch_off_.pierce_work_z + config_.probe.floating_head_travel_mm + config_.probe.touch_off_search_mm;
+    const auto& zax = config_.axes[2];
+    if (zax.soft_limits_enabled && telemetry_.axis_homed[2] && !config_.limit_override) {
+        search = std::min(search, telemetry_.machine_pos_mm[2] - zax.soft_limit_min_mm - 0.1);
+    }
+    MachineCheckInput::BoardLimits board;
+    fillBoardLimitsLocked(board);
+    if (board.known && board.soft_limits && board.travel_known[2]) {
+        search = std::min(search, telemetry_.machine_pos_mm[2] - board.travel_min[2] - 0.1);
+    }
+    if (search < 0.5) {
+        failPierceTouchOffLocked("there is no Z travel left below the pierce height (soft limit)");
+        return;
+    }
+    // Simulator: the sheet is where the program's Z 0 already is
+    const double sim_contact = telemetry_.work_pos_mm[2] +
+                               (frame_z - config_.probe.floating_head_travel_mm - telemetry_.machine_pos_mm[2]);
+    active_probe_mode_ = ProbeMode::PierceTouchOff;
+    if (!beginProbeMoveLocked(core::Axis::Z, -search, std::max(20.0, config_.probe.fast_feed_mm_min), &sim_contact)) {
+        failPierceTouchOffLocked(telemetry_.active_fault_message);
+        return;
+    }
+    telemetry_.pierce_touch_off_active = true;
+}
+
+void MachineController::finishPierceTouchOffLocked(bool hit, double contact_machine_z, const char* why) {
+    active_probe_mode_ = ProbeMode::None;
+    telemetry_.pierce_touch_off_active = false;
+    if (touch_off_.stop_requested) {
+        stopJobLocked(false);
+        if (telemetry_.active_fault_message == "Stopping...") telemetry_.active_fault_message = "Job stopped";
+        return;
+    }
+    if (touch_off_.pause_requested) {
+        telemetry_.state = ControllerState::PausedHold; // Cycle Start lifts, comes back and searches again
+        return;
+    }
+    if (!hit && why) {
+        failPierceTouchOffLocked(why);
+        return;
+    }
+    if (!hit) {
+        char buf[120];
+        std::snprintf(buf, sizeof(buf), "no contact, the sheet is not within %.1f mm of the expected height", config_.probe.touch_off_search_mm);
+        failPierceTouchOffLocked(buf);
+        return;
+    }
+
+    // Work Z 0 = the sheet surface here, in the work coordinate system the program cuts in
+    const auto& seg = program_->segments[touch_off_.segment];
+    const size_t ws = std::min<size_t>(seg.workspace_index, 5);
+    const double tlo = planner::TrajectoryPlanner::toolLengthFor(seg, job_frame_);
+    const double wcs_z = contact_machine_z + config_.probe.floating_head_travel_mm - tlo;
+    telemetry_.workspace_offsets_mm[ws][2] = wcs_z;
+    config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
+    bumpWorkspaceRevisionLocked();
+    refreshWorkFrameLocked();
+    telemetry_.thc_z_offset_mm = 0.0; // Measured afresh: nothing is left of the THC's correction
+    touch_off_.return_plan_z = touch_off_.pierce_work_z + wcs_z + tlo -
+                               telemetry_.workspace_offsets_mm[std::min<size_t>(telemetry_.active_workspace, 5)][2];
+
+    // The sheet may be lower than expected: the rest of the program must still fit the soft limits
+    if (!validateProgramForRunLocked(touch_off_.segment)) {
+        failPierceTouchOffLocked(telemetry_.active_fault_message);
+        return;
+    }
+    if (!motionLocked().startJob(touch_off_.segment, JobStartMode::AfterTouchOff)) {
+        failPierceTouchOffLocked(telemetry_.active_fault_message);
+    }
+}
+
+void MachineController::failPierceTouchOffLocked(const std::string& why) {
+    active_probe_mode_ = ProbeMode::None;
+    telemetry_.pierce_touch_off_active = false;
+    telemetry_.state = ControllerState::PausedHold;
+    telemetry_.active_fault_message = "Touch-off before the pierce failed: " + why +
+                                      ". The torch was not fired. Cycle Start tries again, Stop ends the job";
 }
 
 void MachineController::continueHoleCenterLocked() {

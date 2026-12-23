@@ -1,0 +1,30 @@
+# Detail and tool filter
+keywords: detail drawing tolerance pixel px slow pc performance large program tool filter t1 t2 all show one tool
+
+Two controls at the right end of the toolbar change what the toolpath view draws. They never change what the machine does.
+
+image: program_view_options.png
+@ 163,14,48,22 | left | Detail | Opens the box below it.
+@ 198,56,280,24 | left | Drawing tolerance | How exact curves are drawn.
+@ 227,240,125,24 | right | Tool filter | Shows the moves of one tool only.
+@ 227,262,129,52 | right bottom 25 | The tools | All of them, or one of the program.
+
+## Detail
+
+= 0.5 px | The finest drawing
+= 1.0 px | The normal value
+= 4 px | The fastest drawing, for very large programs or a slow PC
+
+Curves look a little more angular with a high value. Only the picture changes, never the motion.
+
+## Tool filter
+
+The list is only there when the program uses more than one tool.
+
+= Tool: All | Every move of the program
+= Tool: T1 (Active) | Only the moves of T1. **Active** marks the tool that is in use.
+= Tool: T2 | Only the moves of T2
+
+tip: Press `F12` to see how much time the drawing takes. The overlay is meant for reports about a slow PC.
+
+see: program/view, help/trouble

@@ -1,0 +1,31 @@
+# Toolpath view
+keywords: toolpath view preview drawing 3d 2d zoom pan rotate orbit mouse wheel fit reset legend cut active rapid part bounds size progress elapsed time tool position crosshair
+
+Draws the loaded program and shows during the job what is done, what runs now and what is left.
+
+image: program_view.png
+@ 22,17,55,20 | left | Fit view | Shows the whole program.
+@ 83,17,60,20 | left top 4 | 3D or 2D | Switches between the two.
+@ 148,17,72,20 | right top 4 | Reset view | Default angle, 3D only.
+@ 235,17,188,20 | right bottom 4 | Show or hide | Rapid moves, and the points where the tool goes in.
+@ 15,44,283,22 | left | Zoom and angle | Of the view, not of the machine.
+@ 627,44,267,20 | right | Colors | Green is cut, orange runs now, blue is left.
+@ 451,201,31,31 | left dot | Tool | The bright point is the tool.
+@ 17,483,230,24 | left | Part bounds | The size of the program. Check it before you start.
+@ 254,483,207,24 | right bottom | Progress | Moves done, and all moves.
+@ 466,483,155,24 | right | Elapsed | Time since the start.
+
+## Mouse
+
+= Wheel | Zoom
+= Left or middle button and drag | Move the view
+= Right button and drag | Turn the view (3D)
+
+## Good to know
+
+- Dashed gray lines are rapid moves.
+- The red line marks X 0, the green line Y 0. They cross at the work zero, marked **(0,0)**.
+- The view stays dark in the light themes, so the colors keep their contrast.
+- With a height map in use, **Surface compensated** appears next to the check boxes.
+
+see: program/view_2d, program/view_options, program/run

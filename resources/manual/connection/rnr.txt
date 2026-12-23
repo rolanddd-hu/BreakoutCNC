@@ -1,0 +1,32 @@
+# RNR Eco Motion 2.0
+keywords: rnr eco motion usb connect disconnect reconnect step pulse rate 25 50 100 khz kernel frequency serial number vid pid not found lost steps
+
+The USB board known from Mach3. It is connected by itself at every start.
+
+image: connection_rnr.png
+@ 52,6,394,29 | left top 4 | Board | RNR Eco Motion 2.0.
+@ 3,63,276,23 | right | State | Green: connected. **SN** is the serial number.
+@ 8,90,136,28 | left | Connect again | After a loose cable.
+@ 152,90,136,28 | right bottom 19 | Disconnect | Frees the board for another program.
+@ 296,93,127,25 | right bottom 8 | Simulator mode | Ticked: works without the board.
+@ 16,171,418,28 | left | Step pulse rate | Blue is active. Can be changed at rest.
+@ 3,211,216,23 | right | USB number | The board the application looks for.
+
+## Step pulse rate
+
+It limits how fast the motors can turn: the highest speed of an axis is **0.95 x rate / Steps/mm**.
+
+= 100 kHz | Normal. At 200 steps/mm up to 28 500 mm/min.
+= 50 kHz | At 200 steps/mm up to 14 250 mm/min.
+= 25 kHz | At 200 steps/mm up to 7125 mm/min.
+
+If an axis loses steps at high speed, its drive may be too slow for short pulses: try 50 or 25 kHz.
+
+## The board is not found
+
+- Is Mach3 or another program open that uses the board? Close it.
+- Plug the board directly into the PC, not into a USB hub.
+- On Windows no driver is needed. On Linux the udev rule from the README is needed.
+- Then press **Connect USB**.
+
+see: connection/board, connection/simulator, motors/axis

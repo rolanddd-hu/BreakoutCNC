@@ -1,0 +1,21 @@
+# GRBL board on the network
+keywords: network wifi wlan ethernet ip address telnet port 23 fluidnc grblhal esp32 tcp
+
+FluidNC and some grblHAL boards can be reached over the network, without a USB cable.
+
+image: connection_network.png
+@ 190,66,87,29 | right top 4 | Network | Selected here.
+@ 63,102,203,29 | left top 4 | Address | Name or IP address of the board.
+@ 307,102,80,29 | right | Port | 23 is normal.
+@ 3,159,187,23 | left | Firmware | What has answered.
+@ 3,183,104,23 | right | Board state | **Idle**: ready.
+@ 8,234,280,28 | left | Connect, disconnect | After a change press **Reconnect**.
+
+## Good to know
+
+- You find the address in the settings of the board or in your router. Give the board a fixed address, so that it does not change.
+- PC and board must be in the same network.
+
+warning: When the network fails during a job, the board still executes the moves it has received and then stands still **with the spindle on**. For cutting, a USB or network cable is safer than WiFi. The E-stop button of the machine must work without the network.
+
+see: connection/serial, connection/grbl_settings, start/safety

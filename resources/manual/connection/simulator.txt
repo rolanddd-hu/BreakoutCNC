@@ -1,0 +1,24 @@
+# Simulator mode
+keywords: simulator simulation test without board demo offline try learn simulate inputs switches
+
+Everything works without a board: jogging, programs, probing and the settings. Good for learning and for testing a program at the desk.
+
+image: connection_simulator.png
+@ 3,63,131,23 | left | State | Orange: no board, nothing real moves.
+@ 296,93,127,25 | right | Simulator mode | Ticked: the board is not used, even if it is plugged in.
+@ 8,90,136,28 | left | Connect | Leaves the simulator and looks for the board.
+
+## Try this
+
++ Press **RESET E-STOP**.
++ Press **CYCLE START**. A small demo program runs.
++ At the tool change choose **T1 already probed** or **Tool Ready**.
++ Try **FEED HOLD**, the feed override and the views.
+
+## Switches in the simulator
+
+Click an input in the strip at the bottom to press or release its switch: a limit switch, the probe, an interlock. The probing routines find a surface by themselves; with **Simulate Touch** in the section *Probing* you can trigger the probe by hand.
+
+note: When no board is found at the start, the application goes into the simulator by itself. Look at the state line when the real machine does not move.
+
+see: connection/rnr, start/strip, start/run_job

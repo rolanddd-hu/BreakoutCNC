@@ -1,0 +1,43 @@
+# M-codes
+keywords: m-code mcode list reference m0 m1 m2 m30 m3 m4 m5 m6 m7 m8 m9 m48 m98 m100 macro coolant spindle stop end subprogram
+
+These codes switch things on and off or control the program.
+
+## Program
+
+= M0 / M1 | Stop: spindle, torch or laser go off. Then wait for **CYCLE START**. M1 always stops too.
+= M2 / M30 | End of the program. Spindle and coolant go off.
+= M6 T... | Tool change
+
+## Spindle, torch and laser
+
+= M3 S... | On, clockwise. In BreakoutCut: torch or laser on.
+= M4 S... | On, counterclockwise. For a laser: the power follows the speed.
+= M5 | Off
+
+## Coolant
+
+= M7 | Mist on
+= M8 | Flood on
+= M9 | Both off
+
+The outputs for these are chosen under Settings, Inputs & Outputs.
+
+## Your own codes
+
+= M100 ... M999 | Run the script `scripts/macros/M100.lua` and so on. **Only in the MDI line.** In a program they are skipped, with a warning.
+
+## Without effect or not supported
+
+= M48 / M49 | Accepted, but do nothing
+= M98 / M99 | Subprograms are not supported: the program does not start. Set your CAM program to write everything into one program.
+= All others | Skipped, with a warning
+
+## Other letters
+
+= F | Feed, in mm/min or inches/min
+= S | Spindle speed, or laser power
+= T | Tool number, 1 to 255
+= N | Line number. Not needed.
+
+see: program/gcodes, program/check, tools/change, io/outputs

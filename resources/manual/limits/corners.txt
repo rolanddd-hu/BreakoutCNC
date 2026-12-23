@@ -1,0 +1,27 @@
+# Corners and curves
+keywords: corner tolerance constant velocity g61 g64 exact stop limit speed on curves curve acceleration rounding precision vibration slow
+
+Decides how fast the machine goes through corners and curves, and how exact it is there.
+
+image: limits_corners.png
+@ 18,43,198,29 | left top 4 | Corner tolerance | How far a corner may be rounded.
+@ 18,84,163,29 | right | Limit speed on curves | Slows down in tight curves.
+@ 18,125,404,26 | left | Curve acceleration | How hard, in % of the axis acceleration.
+
+## Corner tolerance
+
+= 0.005 mm | Very exact, slow in corners
+= 0.020 mm | The normal value
+= 0.050 mm and more | Fast, for roughing and wood
+
+`G64 P0.05` in a program changes it for that program. `G61` stops exactly at the end of every move: precise, but slow with many short moves.
+
+## Curves
+
+- On: the machine slows down in curves made of many short moves. The tool stays closer to the path and the machine shakes less.
+- **Curve acceleration** below 100 % is good for a heavy machine or one that vibrates. Above 100 % it is faster, but motors can lose steps.
+- On a plasma cutter a slower speed changes the cut. In BreakoutCut the limit is off at first.
+
+note: These settings are for the RNR board. A GRBL-family board has its own: junction deviation, `$11`.
+
+see: motors/axis, program/gcodes

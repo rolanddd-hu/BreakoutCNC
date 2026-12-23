@@ -1,0 +1,21 @@
+# Set up a new machine
+keywords: first setup new machine install begin configure order steps checklist commissioning start here
+
+Do the steps in this order. Keep the power of the motor drives **off** until step 5.
+
++ **Connect the board.** Settings, *Connection*: choose the board and connect it. Without a board you can try everything in the simulator.
++ **Coming from Mach3?** The import takes over most of the settings and leads you through a test: Settings, *Motors*, **MIGRATE FROM MACH3 XML...**
++ **Units and motors.** Settings, *Motors*: Steps/mm, maximum speed and acceleration. Start with low speeds. On GRBL-family boards these values are under *Board Settings*.
++ **E-stop and switches.** Settings, *Limits & Homing*: the inputs of the E-stop, home and limit switches. Press each switch by hand and watch the strip at the bottom: its input must light up.
++ **Switch on the drives.** Jog each axis slowly in both directions. If one moves the wrong way, change **Dir Invert**.
++ **Check the distance.** Settings, *Motors*, **Steps/mm Calibration** measures and corrects it.
++ **End stop check and homing.** Press **START END STOP CHECK** and follow it, then press **HOME ALL** with a hand on the E-stop.
++ **Spindle.** Settings, *Spindle & Feed* and, for a VFD on a cable, *Huanyang VFD*.
++ **Probe and tools.** Settings, *Probe Settings*, *Tool Change* and *Tool Table*.
++ **First program.** Run it in the air, high above the table.
+
+warning: The machine needs an E-stop button that cuts the power of the drives and of the spindle, torch or laser directly. The program can only be a second layer of safety.
+
+tip: The settings are in one file next to the application: `breakout_mill_settings.ini` or `breakout_cut_settings.ini`. Copy it when everything works.
+
+see: connection/board, mach3/import, motors/axis, limits/endstops, start/run_job

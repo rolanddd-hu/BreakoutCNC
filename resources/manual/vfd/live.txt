@@ -1,0 +1,26 @@
+# Huanyang VFD: live values
+keywords: vfd live values telemetry offline current amps rpm frequency voltage temperature alarm fault clear packets errors
+
+Shows what the VFD reports several times per second.
+
+image: vfd_live.png
+@ 13,42,404,23 | left | State | Here the VFD does not answer: check the adapter and the power.
+@ 13,84,178,23 | right | Packets | Sent, received and wrong messages.
+
+## With a connected VFD
+
+= Speed and frequency | What the VFD puts out, and what was asked for
+= Current | How hard the spindle works
+= DC bus and output voltage | The voltage inside the VFD and at the motor
+= Temperature | Of the VFD
+
+## Alarms
+
+When the VFD reports an alarm, the job stops and the alarm is shown here with its name. Remove the cause, then press **Clear VFD Alarm** and **RESET E-STOP**.
+
+## Reading the packet counter
+
+= TX goes up, RX stays 0 | The VFD does not hear the application or the wires are swapped.
+= Errors go up | Wrong baud rate, or disturbance: use a shielded cable and keep it away from the motor cable.
+
+see: vfd/setup, vfd/safety

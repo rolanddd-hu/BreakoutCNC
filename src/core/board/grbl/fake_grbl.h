@@ -1,8 +1,19 @@
 #pragma once
 // FakeGrbl: an in-process GRBL-family board behind transport::IByteStream, for unit tests and the apps' --fake-board mode
 // (GRBL_FAMILY_PLAN.md section 16). It simulates the receive buffer (character counting is checked), a planner
-// queue, motion at constant speed on a sped-up clock, status reports, real-time commands, homing, probing, jogging,
-// alarms, settings and the three flavours' identification. Not a complete GRBL: enough to exercise the app.
+// queue, motion at constant speed on a sped-up clock (feed holds and jog cancels decelerate), status reports, real-time
+// commands, homing, probing, jogging, alarms, settings and the three flavours' identification. Not a complete GRBL.
+//
+// Behaviour that decides whether the app works on a real board, as in the firmware sources (gnea/grbl, grblHAL/core,
+// bdring/FluidNC):
+// - Critical alarms (hard / soft limit; grblHAL also E-stop input and motor fault) end only with a soft reset. GRBL 1.1
+//   is silent until then, grblHAL answers status requests only, FluidNC accepts $X without effect.
+// - While homing a feed hold is ignored, and GRBL 1.1 does not answer at all. A soft reset gives ALARM:6. A failed
+//   homing cycle gives ALARM:8 / 9 and resets the board.
+// - A soft reset sets the overrides back to 100 %.
+// - A jog cancel drops lines not read yet: grblHAL without an ok, FluidNC with one, GRBL 1.1 runs them.
+// - A new spindle speed stops the motion first, except on a feed move in laser mode ($32 = 1).
+// - A held board reads no lines. GRBL 1.1 refuses lines of more than 79 characters.
 #include "core/transport/byte_stream.h"
 #include <algorithm>
 #include <chrono>
@@ -61,6 +72,15 @@ public:
     std::string reject_substring;      // A line containing this is answered with reject_code
     int    reject_code = 20;
     bool   silent = false;             // Stop answering entirely
+    int    lose_ok_every = 0;          // Every so many "ok" answers get lost on the way (0: none)
+    int    oks_lost = 0;
+    bool   freeze_lines = false;       // Lines stay unread in the receive buffer (a slow network, a busy board)
+    int    jog_hangs = 0;              // The next N cancelled jogs end at rest but stay in state Jog until a reset
+    int    hold_hangs = 0;             // The next N feed holds end at rest but stay in Hold:1 until a reset
+    double jog_queue_s = 1e9;          // Smallest time of motion that was queued while jogging (settable)
+    double homing_seconds = 1.0;       // Simulated duration of a homing cycle
+    int    homing_fail_code = 0;       // Homing ends with this alarm (8: switch does not release, 9: not found)
+    bool   legacy_rt = true;           // grblHAL "RT+". false ("RT-"): ? ! ~ after an unread $ line are plain text
     // grblHAL plasma plugin (GrblHal flavour only): Arc OK after M3, |THC: in the status, $350-$369
     bool   plasma_plugin = false;
     int    plasma_mode = 2;            // $350: 0 off, 1 voltage, 2 up/down, 3 arc ok
@@ -68,6 +88,12 @@ public:
     double arc_voltage = 118.5;
     double thc_z_drift_mm = 0.0;       // How far height control moves Z during a cut (reported MPos only)
     std::array<double, 4> g54{0.0, 0.0, 0.0, 0.0};
+    int    start_ms = 0;               // Time from opening the port to the welcome line (an Arduino's boot loader: 1500)
+    bool   quiet_open = false;         // Opening the port does not restart the board: no welcome line (ESP32 boards)
+    std::string limit_pin_x = "'gpio.5:low:pu'"; // FluidNC: in its configuration ($CD)
+    int    macros_run = 0;             // FluidNC: macros started with a real-time byte
+    std::string limit_pins;            // Pressed limit switches (Pn: letters). Set it with pressLimits()
+    bool   hard_limits = false;        // A press outside an alarm and homing: ALARM:1 (also switched on by $21)
     int    axes = 3;                   // 4: an A axis (grblHAL and FluidNC; GRBL 1.1 stays at 3)
 
     // ---- Observations ----
@@ -79,9 +105,14 @@ public:
     bool   spindle_on = false, spindle_ccw = false, flood = false, mist = false;
     bool   arc_ok = false;
     int    torch_starts = 0;
+    std::vector<std::array<double, 4>> spindle_on_at; // Machine position at every M3 / M4 that switched it on
     double spindle_s = 0.0;
     int    feed_ov = 100, rapid_ov = 100, spindle_ov = 100;
     int    resets = 0;
+    int    sync_stops = 0;             // Spindle speed changes that made the motion stop first
+    struct Cut { std::array<double, 4> to; double s; };
+    std::vector<Cut> cuts;             // Finished feed moves (the first 10000) and the S they ran with
+    std::vector<double> air_tails;     // Every M9 that ended the flood: simulated seconds since the last cutting move
 
     std::array<double, 4> position() {
         std::lock_guard<std::mutex> l(m_);
@@ -90,6 +121,10 @@ public:
     std::string currentState() {
         std::lock_guard<std::mutex> l(m_);
         return state;
+    }
+    std::vector<std::array<double, 4>> spindleOnAt() {
+        std::lock_guard<std::mutex> l(m_);
+        return spindle_on_at;
     }
     std::vector<std::string> receivedLines() {
         std::lock_guard<std::mutex> l(m_);
@@ -102,14 +137,77 @@ public:
         }
         return false;
     }
+    double dwell_beam_s = 0.0; // Seconds of G4 with spindle, torch or beam on
+    std::vector<double> airTails() {
+        std::lock_guard<std::mutex> l(m_);
+        return air_tails;
+    }
+    std::vector<Cut> finishedCuts() {
+        std::lock_guard<std::mutex> l(m_);
+        return cuts;
+    }
+    // What the switches and buttons on the machine do now
+    struct Inputs { std::string limits; bool estop, motor_fault, door, probe; };
+    Inputs inputs() {
+        std::lock_guard<std::mutex> l(m_);
+        return {limit_pins, estop_, motor_fault_, door_, probe_touch_};
+    }
+    Flavour flavour() const { return flavour_; }
+    size_t axisCount() const { return (flavour_ != Flavour::Grbl11 && axes >= 4) ? 4 : 3; }
+    // Lines containing this text are answered with reject_code ("" = none)
+    void rejectLines(const std::string& text) {
+        std::lock_guard<std::mutex> l(m_);
+        reject_substring = text;
+    }
+    // Presses the limit switches of these axes ("X", "XZ", "" = all released)
+    void pressLimits(const std::string& letters) {
+        std::lock_guard<std::mutex> l(m_);
+        limit_pins = letters;
+        if ((hard_limits || number(21) != 0) && !letters.empty() && state != "Alarm" && state != "Home") alarm(1);
+    }
+    // grblHAL's E-stop and motor fault inputs: nothing works until they are released and the board was reset
+    void pressEstop(bool on) {
+        std::lock_guard<std::mutex> l(m_);
+        estop_ = on;
+        if (on && flavour_ == Flavour::GrblHal) alarm(10);
+    }
+    void setMotorFault(bool on) {
+        std::lock_guard<std::mutex> l(m_);
+        motor_fault_ = on;
+        if (on && flavour_ == Flavour::GrblHal) alarm(17);
+    }
+    // Opening stops the motion (Door:1); after closing (Door:0) Cycle Start continues it
+    void openDoor(bool open) {
+        std::lock_guard<std::mutex> l(m_);
+        door_ = open;
+        if (state == "Alarm") return;
+        if (!open) {
+            if (state == "Door:1") state = "Door:0";
+        } else if (state == "Home") {
+            endHoming(7);
+        } else {
+            cancelJogNow();
+            state = "Door:1";
+        }
+    }
+    void touchProbe(bool on) {
+        std::lock_guard<std::mutex> l(m_);
+        probe_touch_ = on;
+    }
+    // The feed hold and cycle start buttons wired to the board
+    void pressFeedHold() {
+        std::lock_guard<std::mutex> l(m_);
+        if (!locked_) feedHold();
+    }
+    void pressCycleStart() {
+        std::lock_guard<std::mutex> l(m_);
+        if (!locked_) cycleStart();
+    }
     void raiseAlarm(int code) {
         std::lock_guard<std::mutex> l(m_);
-        planner_.clear();
-        input_.clear();
-        rx_used_ = 0;
-        state = "Alarm";
-        out("ALARM:" + std::to_string(code));
+        alarm(code);
     }
+    // Power off and on, or the reset button on the board
     void restart() {
         std::lock_guard<std::mutex> l(m_);
         doReset(false);
@@ -128,15 +226,28 @@ public:
     void onOpen() {
         std::lock_guard<std::mutex> l(m_);
         last_ = Clock::now();
+        starting_until_ = last_ + std::chrono::milliseconds(start_ms);
+        started_ = start_ms <= 0;
+        if (started_) start();
+    }
+private:
+    void start() {
+        started_ = true;
+        if (flavour_ == Flavour::Grbl11) locked_ = false; // Opening the port resets an Arduino
+        if (locked_) return; // Still waiting for a reset: no welcome line
+        if (quiet_open && flavour_ != Flavour::Grbl11) return;
         out(welcome());
         if (flavour_ == Flavour::Grbl11 && settings_[22] == "1") {
             state = "Alarm";
             out("[MSG:'$H'|'$X' to unlock]");
         }
+        if (inputAlarm() != 0) alarm(inputAlarm()); // Switched on with the E-stop pressed
     }
+public:
 
     void write(const uint8_t* d, size_t n) {
         std::lock_guard<std::mutex> l(m_);
+        if (!started_) return; // The boot loader takes no G-code
         advance();
         for (size_t i = 0; i < n; ++i) {
             const uint8_t c = d[i];
@@ -149,11 +260,7 @@ public:
                 continue;
             }
             partial_.push_back(static_cast<char>(c));
-            ++rx_used_;
-            ++rx_used_line_;
         }
-        // Each complete line also occupies its line end
-        rx_used_ += 0;
         recountRx();
         process();
     }
@@ -163,6 +270,7 @@ public:
         while (true) {
             {
                 std::lock_guard<std::mutex> l(m_);
+                if (!started_ && Clock::now() >= starting_until_) start();
                 advance();
                 process();
                 if (!outbuf_.empty() && !silent) {
@@ -262,15 +370,13 @@ private:
         double cu = 0.0, cv = 0.0, radius = 0.0, a0 = 0.0, sweep = 0.0;
         std::array<double, 4> from{};
         double length = 0.0, done = 0.0;
-    };
-    struct Pending {
-        std::string line;
+        double s = 0.0;      // Spindle speed / laser power of this move
     };
 
     std::string welcome() const {
         switch (flavour_) {
             case Flavour::GrblHal: return "GrblHAL 1.1f ['$' or '$HELP' for help]";
-            case Flavour::FluidNC: return "Grbl 3.7 [FluidNC v3.7.8 (fake) '$' for help]";
+            case Flavour::FluidNC: return "Grbl 4.1 [FluidNC v4.1.1 (fake) '$' for help]";
             default:               return "Grbl 1.1h ['$' for help]";
         }
     }
@@ -280,32 +386,56 @@ private:
     void recountRx() {
         size_t used = partial_.size();
         for (const auto& l : input_) used += l.size() + 1;
-        rx_used_ = used;
         max_rx_used = std::max(max_rx_used, used);
         if (used > rx_size - 1) overflowed = true;
     }
 
+    static bool realtimeByte(uint8_t c) { return c >= 0x80 || c == '?' || c == '!' || c == '~'; }
+    // grblHAL without the legacy commands: ? ! ~ belong to the text from a $ on, until that line has been executed
+    bool legacyAsText() const {
+        if (legacy_rt || flavour_ != Flavour::GrblHal) return false;
+        if (!partial_.empty() && partial_[0] == '$') return true;
+        for (const auto& l : input_) if (!l.empty() && l[0] == '$') return true;
+        return false;
+    }
+
     bool handleRealtime(uint8_t c) {
         const bool hal = flavour_ == Flavour::GrblHal;
-        if (c == '?' || (hal && c == 0x80)) {
-            statusReport();
-            return true;
-        }
-        if (c == '!' || (hal && c == 0x82)) {
-            if (state == "Run") state = "Hold:0";
-            else if (state == "Jog") { cancelJog(); }
-            return true;
-        }
-        if (c == '~' || (hal && c == 0x81)) {
-            if (state.rfind("Hold", 0) == 0) state = planner_.empty() ? "Idle" : "Run";
-            if (plasmaActive() && spindle_on && !arc_ok) arc_ok = true; // Retried by the operator
-            return true;
-        }
         if (c == 0x18) {
             doReset(true);
             return true;
         }
+        if (!realtimeByte(c)) return false;
+        if (c < 0x80 && legacyAsText()) return false;
+        const bool status = c == '?' || (hal && c == 0x80);
+        if (flavour_ == Flavour::Grbl11 && (locked_ || state == "Home")) {
+            status_owed_ = status_owed_ || (status && !locked_); // Homing: answered once it has ended
+            return true;
+        }
+        if (status) {
+            statusReport();
+            return true;
+        }
+        if (flavour_ == Flavour::FluidNC && c >= 0x87 && c <= 0x8A) {
+            ++macros_run; // These bytes start the macros 0 to 3
+            return true;
+        }
+        if (hal && c == 0x87) {
+            homed_told_ = false;
+            statusReport();
+            return true;
+        }
+        if (locked_ || state == "Home") return true;
+        if (c == '!' || (hal && c == 0x82)) {
+            feedHold();
+            return true;
+        }
+        if (c == '~' || (hal && c == 0x81)) {
+            cycleStart();
+            return true;
+        }
         if (c == 0x85) {
+            if (hal) { input_.clear(); partial_.clear(); } // In every state; the dropped lines get no ok
             if (state == "Jog") cancelJog();
             return true;
         }
@@ -333,43 +463,128 @@ private:
         }
         if (c == 0xA0) { flood = !flood; return true; }
         if (c == 0xA1) { mist = !mist; return true; }
-        if (c >= 0x80) return true; // Other real-time bytes: ignored
+        return true; // Other real-time bytes: ignored
+    }
+
+    double number(int n) const {
+        const auto it = settings_.find(n);
+        return it == settings_.end() ? 0.0 : std::atof(it->second.c_str());
+    }
+    // grblHAL, $22 bit 2 (4): after switching on and after a reset nothing but homing is allowed
+    bool homingRequired() const {
+        return flavour_ == Flavour::GrblHal && (static_cast<int>(number(22)) & 5) == 5 && homed_mask_ == 0;
+    }
+    bool critical(int code) const {
+        if (code == 1 || code == 2) return true;
+        if (flavour_ == Flavour::GrblHal) return code == 10 || code == 17 || code == 20;
+        if (flavour_ == Flavour::FluidNC) return code == 13 || code == 16;
         return false;
     }
+    int inputAlarm() const { return flavour_ != Flavour::GrblHal ? 0 : estop_ ? 10 : motor_fault_ ? 17 : 0; }
 
-    void cancelJog() {
-        std::deque<Block> keep;
-        for (const auto& b : planner_) {
-            if (!b.jog) keep.push_back(b);
-        }
-        planner_ = keep;
-        state = "Idle";
+    // Where the next move starts for the G-code parser
+    std::array<double, 4> parserPosition() const {
+        std::array<double, 4> p = planner_.empty() ? pos : planner_.back().target;
+        for (size_t a = 0; a < 4; ++a) p[a] += parser_off_[a];
+        return p;
     }
-
-    void doReset(bool from_command) {
-        const bool moving = (state == "Run" || state == "Jog" || state == "Home");
+    void clearMotion() {
         planner_.clear();
         input_.clear();
         partial_.clear();
-        rx_used_ = 0;
-        spindle_on = false;
-        arc_ok = false;
+        dwell_left_ = homing_left_ = stop_left_ = current_feed_ = 0.0;
+        jog_cancel_ = jog_hung_ = waiting_completion_ = sync_counted_ = status_owed_ = false;
+    }
+    void outputsOff() {
+        spindle_on = arc_ok = flood = mist = cutting_ = false;
         thc_offset_ = 0.0;
-        flood = false;
-        mist = false;
-        dwell_left_ = 0.0;
-        waiting_completion_ = false;
-        homing_left_ = 0.0;
+    }
+    void alarm(int code) {
+        clearMotion();
+        state = "Alarm";
+        out("ALARM:" + std::to_string(code));
+        if (code == 1 || code == 3 || (code >= 6 && code <= 9)) homed_mask_ = 0; // Position lost
+        if (!critical(code)) return;
+        locked_ = true;
+        outputsOff();
+        out("[MSG:Reset to continue]");
+    }
+    // The homing cycle ended without success: the alarm, then the board resets itself
+    void endHoming(int code) {
+        alarm(code);
+        outputsOff();
+        feed_ov = rapid_ov = spindle_ov = 100;
+        out(welcome());
+        out("[MSG:'$H'|'$X' to unlock]");
+    }
+
+    // Decelerates the running motion with the X acceleration ($120); stop_left_ counts down to the standstill
+    void beginStop() { stop_left_ = stop_total_ = std::max(1e-6, current_feed_ / 60.0 / std::max(1.0, number(120))); }
+    void feedHold() {
+        if (state == "Jog") {
+            cancelJog();
+        } else if (state == "Run" && !planner_.empty() && current_feed_ > 0.0) {
+            state = "Hold:1";
+            beginStop();
+        } else if (state == "Run" || state == "Idle") {
+            state = "Hold:0";
+        }
+    }
+    void cycleStart() {
+        if (state == "Hold:0" || state == "Door:0") state = planner_.empty() ? "Idle" : "Run"; // Hold:1 / Door:1: ignored
+        if (plasmaActive() && spindle_on && !arc_ok) arc_ok = true; // Retried by the operator
+    }
+    void cancelJog() {
+        if (jog_cancel_) return;
+        if (flavour_ == Flavour::FluidNC) {
+            while (!input_.empty() && input_.front().rfind("$J", 0) == 0) ok();
+        }
+        jog_cancel_ = true;
+        beginStop();
+    }
+    void cancelJogNow() {
+        jog_cancel_ = false;
+        stop_left_ = 0.0;
+        std::deque<Block> keep;
+        for (const auto& b : planner_) if (!b.jog) keep.push_back(b);
+        planner_ = keep;
+        if (state == "Jog") state = "Idle";
+    }
+
+    bool locked_ = false; // Critical alarm waiting for a reset
+
+    void doReset(bool from_command) {
+        const bool homing = state == "Home";
+        const bool moving = (state == "Run" && !planner_.empty()) || state == "Jog" || state == "Hold:1";
+        const bool was_locked = locked_;
+        locked_ = false;
+        parser_off_ = {};
+        clearMotion();
+        outputsOff();
+        feed_ov = rapid_ov = spindle_ov = 100;
         ++resets;
-        if (moving && from_command) {
-            out("ALARM:3");
-            state = "Alarm";
+        if (flavour_ == Flavour::GrblHal) homed_mask_ = 0;
+        if (!from_command) {
+            homed_mask_ = 0;
+            state = (flavour_ == Flavour::Grbl11 && number(22) != 0) ? "Alarm" : "Idle";
+            out(welcome());
+        } else if (homing) {
+            endHoming(6);
+        } else if (moving) {
+            alarm(3);
             out(welcome());
             out("[MSG:'$H'|'$X' to unlock]");
-            return;
+        } else {
+            if (flavour_ == Flavour::FluidNC && was_locked) {
+                const unsigned all = axisCount() == 4 ? 15U : 7U;
+                if ((homed_mask_ & all) != all) alarm(14); else state = "Idle";
+            } else if (state != "Alarm") {
+                state = "Idle";
+            }
+            out(welcome());
         }
-        if (state != "Alarm") state = "Idle";
-        out(welcome());
+        if (inputAlarm() != 0) alarm(inputAlarm()); // Still pressed: at once in alarm again
+        else if (state != "Alarm" && homingRequired()) alarm(11);
     }
 
     void statusReport() {
@@ -378,10 +593,16 @@ private:
         std::array<double, 4> shown = pos;
         shown[2] += thc_offset_;
         std::string r = "<" + st + "|MPos:" + values(shown);
-        std::snprintf(buf, sizeof(buf), "|FS:%.0f,%.0f", current_feed_, spindle_on ? spindle_s : 0.0);
+        // Laser mode: the output is off during rapids
+        const bool dark = number(32) == 1 && state == "Run" && !planner_.empty() && planner_.front().rapid;
+        std::snprintf(buf, sizeof(buf), "|FS:%.0f,%.0f", current_feed_, spindle_on && !dark ? spindle_s : 0.0);
         r += buf;
         std::string pins;
         if (probeTouching()) pins += 'P';
+        pins += limit_pins;
+        if (door_) pins += 'D';
+        if (estop_ && flavour_ != Flavour::Grbl11) pins += 'E';
+        if (motor_fault_ && flavour_ != Flavour::Grbl11) pins += 'F';
         if (!pins.empty()) r += "|Pn:" + pins;
         std::snprintf(buf, sizeof(buf), "|Ov:%d,%d,%d", feed_ov, rapid_ov, spindle_ov);
         r += buf;
@@ -390,7 +611,12 @@ private:
         if (flood) acc += 'F';
         if (mist) acc += 'M';
         if (!acc.empty()) r += "|A:" + acc;
-        if (flavour_ == Flavour::GrblHal && homed_) r += "|H:1," + std::to_string(homed_mask_);
+        // Only after a change (homing) and in a complete report (0x87). A reset forgets the homing without a word
+        if (flavour_ == Flavour::GrblHal && !homed_told_) {
+            homed_told_ = true;
+            const unsigned all = axisCount() == 4 ? 15U : 7U; // 0: not every axis is homed; the mask tells which are
+            r += std::string("|H:") + ((homed_mask_ & all) == all ? "1," : "0,") + std::to_string(homed_mask_);
+        }
         if (plasmaActive()) {
             std::string f;
             if (arc_ok) f += 'A';
@@ -406,7 +632,6 @@ private:
         out(r);
     }
 
-    size_t axisCount() const { return (flavour_ != Flavour::Grbl11 && axes >= 4) ? 4 : 3; }
     std::string values(const std::array<double, 4>& v) const {
         std::string r;
         char b[32];
@@ -425,7 +650,7 @@ private:
         if (std::isnan(probe_hole_radius)) return false;
         return std::hypot(pos[0] - probe_hole_x, pos[1] - probe_hole_y) >= probe_hole_radius - 1e-9;
     }
-    bool probeTouching() const { return probeTouchingZ() || probeTouchingWall(); }
+    bool probeTouching() const { return probe_touch_ || probeTouchingZ() || probeTouchingWall(); }
 
     // Simulated time
     void advance() {
@@ -435,27 +660,76 @@ private:
         if (silent) return;
         if (homing_left_ > 0.0) {
             homing_left_ -= dt;
-            if (homing_left_ <= 0.0) {
+            if (homing_left_ <= 0.0 && homing_fail_code != 0) {
+                endHoming(homing_fail_code);
+            } else if (homing_left_ <= 0.0) {
                 homing_left_ = 0.0;
                 for (size_t a = 0; a < axisCount(); ++a) {
                     if (homing_axes_ & (1U << a)) pos[a] = 0.0;
                 }
-                homed_ = true;
+                homed_told_ = false;
                 homed_mask_ |= homing_axes_;
                 state = "Idle";
                 finishCompletion();
+                if (status_owed_) statusReport();
+                status_owed_ = false;
             }
             return;
         }
-        if (state.rfind("Hold", 0) == 0 || state == "Alarm") {
+        if (stop_left_ > 0.0) {
+            // Feed hold or jog cancel: the speed falls evenly to zero
+            const double use = std::min(dt, stop_left_);
+            const double mean = (stop_left_ - use / 2.0) / stop_total_;
+            stop_left_ -= use;
+            const std::string holding = state;
+            travel(use * mean);
+            if (state != "Alarm") state = holding;
+            if (stop_left_ <= 1e-12) {
+                stop_left_ = 0.0;
+                current_feed_ = 0.0;
+                if (jog_cancel_ && jog_hangs > 0) { --jog_hangs; jog_hung_ = true; }
+                else if (jog_cancel_) cancelJogNow();
+                else if (state == "Hold:1" && hold_hangs > 0) --hold_hangs;
+                else if (state == "Hold:1") state = "Hold:0";
+            }
+            return;
+        }
+        if (suspended() || state == "Alarm") {
             current_feed_ = 0.0;
             return;
         }
+        travel(dt);
+        if (state == "Jog" && !planner_.empty() && planner_.back().jog && planner_.back().feed > 0.0) {
+            double d = 0.0;
+            for (size_t a = 0; a < 4; ++a) d += std::pow(planner_.back().target[a] - pos[a], 2);
+            jog_queue_s = std::min(jog_queue_s, std::sqrt(d) * 60.0 / planner_.back().feed);
+        }
+    }
+    bool suspended() const { return jog_cancel_ || state.rfind("Hold", 0) == 0 || state.rfind("Door", 0) == 0; }
+
+    void finishBlock() {
+        const Block& b = planner_.front();
+        if (!b.rapid && !b.jog && !b.probe && cuts.size() < 10000) cuts.push_back({b.target, b.s});
+        planner_.pop_front();
+    }
+
+    // Runs the planned moves and dwells for dt simulated seconds
+    void travel(double dt) {
+        double left = dt;
+        bool beam = false; // The time used last was a cutting move
+        auto countTail = [&] {
+            tail_ = beam ? 0.0 : tail_ + (left - dt);
+            left = dt;
+        };
         while (dt > 1e-12) {
+            countTail();
+            beam = false;
             if (dwell_left_ > 0.0) {
                 const double use = std::min(dt, dwell_left_);
+                if (spindle_on) dwell_beam_s += use;
                 dwell_left_ -= use;
                 dt -= use;
+                countTail();
                 if (dwell_left_ <= 1e-12) {
                     dwell_left_ = 0.0;
                     finishCompletion();
@@ -464,14 +738,17 @@ private:
             }
             if (planner_.empty()) {
                 current_feed_ = 0.0;
+                if (state == "Jog") jog_queue_s = 0.0;
                 if (state == "Run" || state == "Jog") state = "Idle";
                 if (waiting_completion_ && completion_on_empty_) finishCompletion();
                 break;
             }
             Block& b = planner_.front();
             state = b.jog ? "Jog" : "Run";
+            beam = spindle_on && !b.rapid && !b.jog && !b.probe;
             const double feed = b.rapid ? 3000.0 * rapid_ov / 100.0 : (b.jog ? b.feed : b.feed * feed_ov / 100.0);
             current_feed_ = feed;
+            if (!b.jog && !b.probe) spindle_s = b.s;
             cutting_ = !b.rapid && !b.jog && !b.probe && spindle_on;
             thc_locked_ = false;
             if (thcRunning() && thc_z_drift_mm != 0.0) {
@@ -485,7 +762,7 @@ private:
                 if (b.done + step >= b.length) {
                     dt -= (b.length - b.done) / speed;
                     pos = b.target;
-                    planner_.pop_front();
+                    finishBlock();
                     continue;
                 }
                 b.done += step;
@@ -510,7 +787,7 @@ private:
                 dt -= len / speed;
                 pos = b.target;
                 const bool was_probe = b.probe;
-                planner_.pop_front();
+                finishBlock();
                 if (was_probe) {
                     out("[PRB:" + values(pos) + ":0]");
                     finishCompletion();
@@ -533,6 +810,8 @@ private:
                 finishCompletion();
             }
         }
+        countTail();
+        tail_ += dt; // Time without motion
     }
 
     void finishCompletion() {
@@ -549,19 +828,27 @@ private:
             if (std::toupper(static_cast<unsigned char>(line[i])) == letter) {
                 // Skip letters inside "$J=" etc. are handled by callers
                 char* end = nullptr;
-                v = std::strtod(line.c_str() + i + 1, &end);
+                v = number(line.c_str() + i + 1, &end);
                 if (end != line.c_str() + i + 1) return true;
             }
         }
         return false;
     }
 
+    // G-code numbers: strtod would read the "0X6" of "G0X6" as hexadecimal
+    static double number(const char* p, char** end) {
+        const std::string digits(p, std::strspn(p, "+-.0123456789"));
+        char* e = nullptr;
+        const double v = std::strtod(digits.c_str(), &e);
+        if (end) *end = const_cast<char*>(p) + (e - digits.c_str());
+        return v;
+    }
     static std::vector<double> allG(const std::string& line) {
         std::vector<double> gs;
         for (size_t i = 0; i < line.size(); ++i) {
             if (line[i] == 'G') {
                 char* end = nullptr;
-                const double v = std::strtod(line.c_str() + i + 1, &end);
+                const double v = number(line.c_str() + i + 1, &end);
                 if (end != line.c_str() + i + 1) gs.push_back(v);
             }
         }
@@ -575,19 +862,23 @@ private:
     }
 
     void process() {
-        if (silent) return;
-        while (!input_.empty() && !waiting_completion_ && homing_left_ <= 0.0) {
+        if (silent || freeze_lines || jog_hung_) return;
+        if (locked_ && flavour_ != Flavour::FluidNC) return; // Lines stay unread until the reset
+        while (!input_.empty() && !waiting_completion_ && homing_left_ <= 0.0 && !suspended()) {
             const std::string line = input_.front();
             if (!handleLine(line)) break; // Waits (planner full / sync)
         }
     }
 
     void ok() {
-        out("ok");
+        sync_counted_ = false;
+        if (lose_ok_every > 0 && ++ok_count_ % lose_ok_every == 0) ++oks_lost;
+        else out("ok");
         input_.pop_front();
         recountRx();
     }
     void error(int code) {
+        sync_counted_ = false;
         out("error:" + std::to_string(code));
         input_.pop_front();
         recountRx();
@@ -601,12 +892,9 @@ private:
         }
         if (line.empty()) { ok(); return true; }
         if (!reject_substring.empty() && raw.find(reject_substring) != std::string::npos) { error(reject_code); return true; }
-        if (line.size() > 255) { error(11); return true; }
+        if (line.size() > (flavour_ == Flavour::Grbl11 ? 79U : 255U)) { error(11); return true; }
         if (line[0] == '$') return handleDollar(raw, line);
         if (state == "Alarm") { error(9); return true; }
-        if (state.rfind("Hold", 0) == 0) {
-            // Lines are queued while held (planner permitting)
-        }
         // Strip a line number
         if (line[0] == 'N') {
             size_t i = 1;
@@ -646,6 +934,7 @@ private:
                 if (line[i] != 'M') continue;
                 const int m = std::atoi(line.c_str() + i + 1);
                 if (m == 3 || m == 4) {
+                    if (!spindle_on) spindle_on_at.push_back(pos);
                     spindle_on = true;
                     spindle_ccw = (m == 4);
                     if (plasmaActive() && plasma_mode != 0 && !arc_ok) {
@@ -667,20 +956,34 @@ private:
                 }
                 if (m == 7) mist = true;
                 if (m == 8) flood = true;
-                if (m == 9) { flood = false; mist = false; }
+                if (m == 9) {
+                    if (flood) air_tails.push_back(tail_);
+                    flood = mist = false;
+                }
             }
         }
-        if (word(line, 'S', v)) spindle_s = v;
-        if (word(line, 'F', v)) feed_ = v;
         for (double g : gs) {
             if (std::abs(g - 0) < 1e-3) motion_ = 0;
             if (std::abs(g - 1) < 1e-3) motion_ = 1;
             if (std::abs(g - 2) < 1e-3) motion_ = 2;
             if (std::abs(g - 3) < 1e-3) motion_ = 3;
         }
+        if (word(line, 'S', v) && v != s_modal_) {
+            // Only a feed move in laser mode takes a new power along; every other change waits for the standstill
+            const bool feed_move = motion_ != 0 && line.find_first_of("XYZA") != std::string::npos;
+            const bool inline_power = number(32) == 1 && feed_move;
+            if (spindle_on && !inline_power && !planner_.empty()) {
+                if (!sync_counted_) ++sync_stops;
+                sync_counted_ = true;
+                return false;
+            }
+            s_modal_ = v;
+        }
+        if (planner_.empty()) spindle_s = s_modal_;
+        if (word(line, 'F', v)) feed_ = v;
         const bool probe = hasG(gs, 38.3) || hasG(gs, 38.2);
         const bool machine = hasG(gs, 53);
-        std::array<double, 4> target = planner_.empty() ? pos : planner_.back().target;
+        std::array<double, 4> target = parserPosition();
         const std::array<double, 4> start = target;
         bool axis = false;
         const char letters[4] = {'X', 'Y', 'Z', 'A'};
@@ -693,6 +996,12 @@ private:
             }
         }
         if (!axis && !probe) { ok(); return true; }
+        if (!beyondTravel(target)) parser_off_ = {};
+        if (beyondTravel(target)) {
+            if (!planner_.empty()) return false; // The moves before it are still made
+            alarm(2);
+            return true;
+        }
         if (probe) {
             if (!planner_.empty()) return false;
             if (probeTouching()) {
@@ -746,10 +1055,20 @@ private:
         b.target = target;
         b.feed = feed_;
         b.rapid = motion_ == 0;
+        b.s = s_modal_;
         planner_.push_back(b);
         if (state == "Idle") state = "Run";
         ok();
         return true;
+    }
+
+    // Soft limits ($20): the travel $130-$133 on the negative side of machine zero
+    bool beyondTravel(const std::array<double, 4>& target) const {
+        if (number(20) == 0) return false;
+        for (size_t a = 0; a < axisCount(); ++a) {
+            if (target[a] > 1e-6 || target[a] < -number(130 + static_cast<int>(a)) - 1e-6) return true;
+        }
+        return false;
     }
 
     bool handleDollar(const std::string& raw, const std::string& line) {
@@ -759,32 +1078,43 @@ private:
             double f = 0.0;
             if (!word(j, 'F', f)) { error(16); return true; }
             const bool inc = j.find("G91") != std::string::npos;
-            std::array<double, 4> target = planner_.empty() ? pos : planner_.back().target;
+            std::array<double, 4> target = parserPosition();
             const std::array<double, 4> start = target;
             const char letters[4] = {'X', 'Y', 'Z', 'A'};
             double v = 0.0;
             for (size_t a = 0; a < axisCount(); ++a) {
                 if (word(j, letters[a], v)) target[a] = inc ? start[a] + v : v + g54[a];
             }
+            if (flavour_ == Flavour::FluidNC && number(20) != 0) { // Shortens the jog to the end of the travel
+                for (size_t a = 0; a < axisCount(); ++a) target[a] = std::clamp(target[a], -number(130 + static_cast<int>(a)), 0.0);
+            }
+            if (beyondTravel(target)) { error(15); return true; }
             if (planner_.size() >= planner_blocks) return false;
             Block b;
             b.target = target;
             b.feed = f;
             b.jog = true;
             planner_.push_back(b);
+            parser_off_ = {};
             state = "Jog";
             ok();
             return true;
         }
-        if (!planner_.empty() || (state != "Idle" && state != "Alarm")) return false;
+        if (state == "Run" && planner_.empty()) state = "Idle";
+        if (line == "$G") {
+            out("[GC:G0 G54 G17 G21 G90 G94 M5 M9 T0 F0 S0]");
+            ok();
+            return true;
+        }
+        if (state != "Idle" && state != "Alarm") { error(8); return true; } // Refused while anything moves
         if (line == "$I") {
             switch (flavour_) {
                 case Flavour::GrblHal:
                     out("[VER:1.1f.20230610:]");
                     out("[OPT:VNMHSL,35,1024," + std::to_string(axisCount()) + ",0]");
                     out(axisCount() == 4 ? "[AXS:4:XYZA]" : "[AXS:3:XYZ]");
-                    out(plasmaActive() && plasma_mode != 0 ? "[NEWOPT:ENUMS,RT+,HOME,TC,SED,THC]"
-                                                           : "[NEWOPT:ENUMS,RT+,HOME,TC,SED]");
+                    out(std::string("[NEWOPT:ENUMS,") + (legacy_rt ? "RT+" : "RT-") + ",HOME,TC,SED" +
+                        (plasmaActive() && plasma_mode != 0 ? ",THC]" : "]"));
                     out("[FIRMWARE:grblHAL]");
                     if (plasmaActive()) {
                         static const char* modes[] = {"Off", "Voltage", "Up/down", "Arc ok"};
@@ -793,7 +1123,7 @@ private:
                     out("[AUX IO:0,4,0,0]");
                     break;
                 case Flavour::FluidNC:
-                    out("[VER:3.7 FluidNC v3.7.8:]");
+                    out("[VER:4.1 FluidNC v4.1.1 (fake) :]");
                     out("[OPT:PHS]");
                     break;
                 default:
@@ -807,7 +1137,7 @@ private:
         if (line == "$I+" && flavour_ == Flavour::GrblHal) {
             out("[VER:1.1f.20230610:]");
             out("[OPT:VNMHSL,35,1024," + std::to_string(axisCount()) + ",0]");
-            out("[NEWOPT:ENUMS,RT+,HOME,TC,SED]");
+            out(std::string("[NEWOPT:ENUMS,") + (legacy_rt ? "RT+" : "RT-") + ",HOME,TC,SED]");
             out("[FIRMWARE:grblHAL]");
             out("[DRIVER:emulator]");
             ok();
@@ -854,7 +1184,11 @@ private:
                 settings_[358] = "3.0";
                 settings_[360] = "3";
             }
-            for (const auto& [n, v] : settings_) out("$" + std::to_string(n) + "=" + v);
+            for (const auto& [n, v] : settings_) {
+                // The ones a real FluidNC 4.1.1 lists
+                if (flavour_ == Flavour::FluidNC && n != 13 && (n < 20 || n > 23) && n != 30 && n != 32 && n < 100) continue;
+                out("$" + std::to_string(n) + "=" + v);
+            }
             ok();
             return true;
         }
@@ -875,12 +1209,16 @@ private:
         }
         if (line == "$CD") {
             out("name: fake");
-            out("axes:");
-            out("  x:");
+            out("axes: ");
+            out("  X: "); // FluidNC 3: x, y, z
             out("    steps_per_mm: " + settings_[100]);
-            out("    max_rate_mm_per_min: 3000.000");
-            out("  y:");
+            out("    max_rate_mm_per_min: " + settings_[110]);
+            out("    motor0: ");
+            out("      limit_pos_pin: " + limit_pin_x);
+            out("  Y: ");
             out("    steps_per_mm: 250.000");
+            out("    motor0: ");
+            out("      limit_pos_pin: NO_PIN");
             ok();
             return true;
         }
@@ -894,19 +1232,23 @@ private:
             ok();
             return true;
         }
-        if (line == "$G") {
-            out("[GC:G0 G54 G17 G21 G90 G94 M5 M9 T0 F0 S0]");
+        if (line == "$S" && flavour_ == Flavour::FluidNC) {
+            out("$Config/Filename=config.yaml");
+            out("$Report/Status=1");
+            out("$Start/Message=Grbl \\V [FluidNC \\B (\\R) \\H]");
             ok();
             return true;
         }
         if (line == "$X") {
-            if (state == "Alarm") state = "Idle";
+            if (flavour_ == Flavour::GrblHal && state == "Alarm" && door_) { error(13); return true; }
+            if (state == "Alarm" && homingRequired()) { error(46); return true; }
+            if (state == "Alarm" && !locked_) state = "Idle"; // FluidNC answers a critical alarm with ok and no effect
             out("[MSG:Caution: Unlocked]");
             ok();
             return true;
         }
         if (line.rfind("$H", 0) == 0) {
-            if (settings_[22] != "1") { error(5); return true; }
+            if ((static_cast<int>(number(22)) & 1) == 0) { error(5); return true; }
             homing_axes_ = 0;
             if (line.size() == 2) homing_axes_ = axisCount() == 4 ? 15 : 7;
             for (char c : line.substr(2)) {
@@ -915,12 +1257,16 @@ private:
                 if (c == 'Z') homing_axes_ |= 4;
                 if (c == 'A' && axisCount() == 4) homing_axes_ |= 8;
             }
+            if (locked_) { error(9); return true; }
+            homed_mask_ &= ~static_cast<unsigned>(homing_axes_);
             state = "Home";
-            homing_left_ = 1.0;
+            homing_left_ = homing_seconds;
             waiting_completion_ = true;
             return true;
         }
         if (line.size() > 2 && line[1] == '/' && flavour_ == Flavour::FluidNC) {
+            // The one value $CD reads back from the settings
+            if (line.rfind("$/AXES/X/STEPS_PER_MM=", 0) == 0) settings_[100] = raw.substr(raw.find('=') + 1);
             ok();
             return true;
         }
@@ -928,7 +1274,21 @@ private:
         if (eq != std::string::npos) {
             const int n = std::atoi(line.c_str() + 1);
             if (n == 10 && std::atoi(line.c_str() + eq + 1) > 3) { error(3); return true; }
-            settings_[n] = raw.substr(raw.find('=') + 1);
+            if (flavour_ == Flavour::FluidNC && n != 10) { // Kept in config.yaml: $/axes/x/...=
+                error(162);
+                out("[MSG:ERR: Read-only setting]");
+                return true;
+            }
+            const std::string value = raw.substr(raw.find('=') + 1);
+            if (flavour_ == Flavour::Grbl11 && n >= 100 && n <= 102 && std::atof(value.c_str()) > 0.0) {
+                // GRBL 1.1 counts steps: with a new scale the position it reports changes without a move.
+                // Its parser keeps the old position until a reset: the next relative move goes wrong
+                double& p = pos[static_cast<size_t>(n - 100)];
+                const double was = p;
+                p *= std::atof(settings_[n].c_str()) / std::atof(value.c_str());
+                parser_off_[static_cast<size_t>(n - 100)] += was - p;
+            }
+            settings_[n] = value;
             ok();
             return true;
         }
@@ -942,20 +1302,31 @@ private:
     std::string outbuf_;
     std::string partial_;
     std::deque<std::string> input_;
-    size_t rx_used_ = 0, rx_used_line_ = 0;
     std::deque<Block> planner_;
     std::map<int, std::string> settings_;
+    Clock::time_point starting_until_{};
+    bool started_ = true;
+    int ok_count_ = 0;
+    std::array<double, 4> parser_off_{}; // Parser position minus machine position (GRBL 1.1 after new Steps/mm)
     bool absolute_ = true;
     int  plane_ = 17;
     int  motion_ = 0;
     double feed_ = 0.0;
     double current_feed_ = 0.0;
     double dwell_left_ = 0.0;
+    double tail_ = 0.0; // Since the last cutting move (air_tails)
+    double stop_left_ = 0.0, stop_total_ = 1.0; // Deceleration of a feed hold / jog cancel (simulated seconds)
+    bool jog_cancel_ = false;
+    bool jog_hung_ = false;  // At rest in state Jog: reads no lines, only a reset helps
+    double s_modal_ = 0.0;      // Last programmed S (spindle_s: of the move being made)
+    bool sync_counted_ = false; // The waiting line is already counted in sync_stops
+    bool status_owed_ = false;  // GRBL 1.1: asked for a status report while homing
+    bool estop_ = false, motor_fault_ = false, door_ = false, probe_touch_ = false;
     bool waiting_completion_ = false;
     bool completion_on_empty_ = false;
     double homing_left_ = 0.0;
     uint8_t homing_axes_ = 0;
-    bool homed_ = false;
+    bool homed_told_ = true; // The homing state was reported
     unsigned homed_mask_ = 0;
     bool cutting_ = false;      // A feed move with the torch on
     bool thc_locked_ = false;

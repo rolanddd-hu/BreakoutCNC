@@ -1,0 +1,24 @@
+# Alignment camera
+keywords: camera alignment usb webcam top down positioning mirror x y calibrate wizard not calibrated refresh
+
+A camera beside the spindle that looks straight down. With it you find the zero point by eye and see the program on top of the real workpiece.
+
+image: camera_camera.png
+@ 360,58,64,17 | right top 4 | Refresh | Looks for cameras again.
+@ 18,87,413,29 | left | Camera | Choose it here. This one is a simulated camera.
+@ 18,128,183,29 | right | Mirror | When left and right or front and rear are swapped.
+@ 341,186,93,23 | right | State | Orange: calibrate it first.
+@ 18,264,413,34 | left | Calibrate | Two steps, see the next pages.
+
+## Mount the camera
+
+- Fix it to the spindle or to the Z axis, looking exactly down. It must not move later.
+- Set the focus to the height at which you will use it, and always use it at this height.
+- X+ in the picture must go to the right and Y+ up. Otherwise use **Mirror**.
+
+## Good to know
+
+- The camera picture appears behind the program in the toolpath view.
+- The calibration is saved. Repeat it when the camera or its holder was moved.
+
+see: camera/offset, camera/fov, camera/overlay

@@ -1,0 +1,41 @@
+# Tool Table
+keywords: tool table length offset g43 g49 h tlo diameter reference tool measure tool setter description add delete library touch off not configured
+
+Every tool has another length. Here you choose how the machine deals with that, and keep the list of your tools.
+
+image: tools_table.png
+@ 8,30,420,29 | left top 4 | Tool length mode | Three ways, see below.
+@ 11,153,342,23 | right top 4 | In use now | Number and length of the active tool.
+@ 11,177,407,40 | left | Reminder | Orange: measure the reference tool first.
+@ 8,229,259,29 | right top 4 | Tool in spindle | Tell the application which tool is in.
+@ 8,265,206,28 | left | Load tool | Uses its length. **Nothing moves.**
+@ 222,265,206,28 | right | Cancel offset | Works without a tool length.
+@ 8,300,259,29 | left | Reference tool | Its length is 0. All others are compared with it.
+@ 9,366,420,29 | right | Active tool | The blue row. The star marks the reference tool.
+@ 286,399,70,28 | left bottom 4 | Measure | Gray until the reference tool is measured.
+@ 364,432,58,28 | right | Delete | Not possible for the active tool.
+@ 8,470,416,29 | right bottom 8 | New tool | Number, then **Add Tool**.
+
+## Tool length mode
+
+= Not configured | G43 in programs is ignored, with a warning. Choose one of the other two.
+= Touch off Z after every tool change | You find the Z zero again with each tool. Needs no tool setter.
+= Tool table (apply G43 H<n>) | Each tool is measured once. After that a tool change needs no probing.
+
+## Measure the tools
+
++ Fix the tool setter on the table. It stays there.
++ Put in the reference tool, jog it over the tool setter and press **Measure** in its line.
++ Put in the next tool and do the same, until all are measured.
++ Load any measured tool with **Load Tool (G43)** and set the Z zero on the workpiece once. It is right for all tools.
+
+## Good to know
+
+- Measure the reference tool again after every start and after homing Z.
+- You can also type the lengths. A shorter tool than the reference has a negative length.
+- In the program every `M6 T2` must be followed by `G43 H2`. CAM programs with a Mach3 post-processor do that.
+- The diameter and the description are for you: they do not change the path.
+
+warning: A wrong length lets the tool drive into the workpiece or the table. Check each new tool: drive slowly to a known height above the workpiece and compare.
+
+see: tools/change, probe/settings, program/gcodes

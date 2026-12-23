@@ -1,0 +1,33 @@
+# End Stop Check
+keywords: end stop check endstop limit switch home switch homing locked works not checked start cancel check again wiring test press gray h button home all greyed out
+
+Homing only works when the switches work. Before the first homing you therefore press each switch once by hand, and the application checks that the right input reacts.
+
+image: limits_endstops.png
+@ 13,88,329,19 | left | Checked | Green: this switch works.
+@ 13,109,346,19 | right | Checking now | Blue, with **>**.
+@ 13,130,366,19 | left | Not checked | Orange: still to do.
+@ 13,159,303,23 | right | What to do | Press this switch by hand, then let it go.
+@ 13,182,373,40 | left | Wrong switch | Another input has reacted. Check the wiring.
+@ 18,231,399,32 | right | Cancel | The switches already checked stay checked.
+
+## How to do it
+
++ Press **START END STOP CHECK**. The machine goes into E-stop, so nothing can move.
++ Press the switch that is asked for, then release it. The next one follows by itself.
++ When all are green press **RESET E-STOP**. **HOME ALL** and the **H** buttons work now.
+
+## When a switch does not react
+
+- Watch its lamp in the strip at the bottom. No change: check the cable and the number of the input.
+- The lamp is on while nothing is pressed: change **Active Low** of this switch.
+- Another input reacts: two cables or two numbers are swapped.
+
+## Good to know
+
+- The result is saved. It must be repeated only when you change an input or its polarity.
+- **CHECK AGAIN** starts from the beginning, for example after work on the machine.
+- The check is also needed for `cnc.home()` in scripts and `$H` in the *Board Console*.
+- In the simulator it is not needed.
+
+see: limits/axis, io/inputs, dro/position

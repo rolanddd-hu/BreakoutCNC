@@ -1,0 +1,27 @@
+# Surface: use the result
+keywords: surface compensation apply cancel disable clear height map peak to peak warp mean offset min max dz result
+
+After probing the program follows the measured surface by itself.
+
+image: probe_surface_result.png
+@ 13,162,303,23 | left top 4 | In use | The program is adapted to the surface.
+@ 8,208,419,38 | right top 4 | Start again | Measures again and replaces the map.
+@ 8,262,205,32 | left | Switch off | The program runs flat again. The map stays.
+@ 221,262,205,32 | right | Clear | Deletes the map.
+@ 18,378,300,42 | left | Lowest and highest point | Compared with Z 0.
+@ 13,425,274,23 | right | Difference | How uneven the surface is in total.
+@ 13,450,281,23 | left | Average | Far from 0? Then the Z zero is not at the surface.
+
+## Is it on?
+
+- The start button says **CYCLE START surface compensated**.
+- The toolpath view shows **Surface compensated** and the points.
+- **Apply Compensation** switches a stored map on again.
+
+## Good to know
+
+- The map belongs to the place on the table where it was measured. Turn or move the workpiece: probe again.
+- Clear the map before the next job. Otherwise the next program follows the old surface.
+- Outside the measured area there are no heights. Measure at least the area of the program.
+
+see: probe/surface, start/status, program/view

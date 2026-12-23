@@ -1,0 +1,31 @@
+# Framing
+keywords: framing frame job bounding box low power beam red dot both dry run motion only framing speed position material
+
+The laser head drives once around the job, so that you see where it will be on the material.
+
+image: laser_framing.png
+@ 18,39,399,29 | left top 4 | How | Click for the list, see below.
+@ 18,74,246,29 | right top 4 | Beam | Power of the weak beam.
+@ 18,109,74,29 | left | Speed | How fast it goes round.
+@ 18,150,399,36 | right | Frame | **The machine moves**, at the present height.
+@ 24,288,387,23 | left | Low-power beam | Weak beam, just visible.
+@ 24,311,387,23 | right | Red dot | Pointer on OUT2, laser off.
+@ 24,334,387,23 | left | Both | The red dot follows the outline.
+@ 24,357,387,23 | right | Motion only | No light at all.
+
+## How to do it
+
++ Load the program and set X and Y zero.
++ Close the lid and choose the way of framing.
++ Press **FRAME JOB BOUNDING BOX**. The head draws the rectangle around the whole job.
++ Move the material or the zero point and repeat.
+
+## Good to know
+
+- With the beam all *Laser Interlocks* must be fine. The red dot and the motion alone work without them.
+- Nothing moves when the rectangle leaves the soft limits.
+- A glass tube does not light below about 10 %. Use the red dot there.
+
+warning: Even a weak beam damages the eyes. Wear laser goggles for the wavelength of your laser.
+
+see: laser/pointer, laser/power, laser/interlocks

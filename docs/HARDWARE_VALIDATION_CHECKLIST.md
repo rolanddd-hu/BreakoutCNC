@@ -134,6 +134,8 @@ Faults to watch for: *"MOTION BOARD STOPPED ACKNOWLEDGING MOTION DATA"* (acks la
 - [ ] Change the feed override slider during the run (50% -> 150% -> 100%): speed change within
       ~0.5 s, DRO never jumps.
 - [ ] Program with `M0` in the middle: pauses with *"Program stop (M0/M1)"*, Cycle Start continues.
+- [ ] The same with the spindle on (no tool), on every board type, with and without `M5` before `M0`: the spindle really stops at
+      `M0`, and starts again only when the program needs it.
 - [ ] **[ASSUMPTION] behaviour after `CancelSequence`.** Press **EMERGENCY STOP** mid-move, reset.
       Expect either no correction message, or one correction; DRO must then match `rnr_hid_test`
       steps. Note which happened. (If feedback was never validated in Phase 4, the axes are marked
@@ -144,13 +146,49 @@ Faults to watch for: *"MOTION BOARD STOPPED ACKNOWLEDGING MOTION DATA"* (acks la
 Tip: temporarily set `homing_max_travel_mm = 50` under `[Axis_0]` .. `[Axis_2]` in the settings
 file so a failed search ends quickly (restore afterwards).
 
+- [ ] **End Stop Check** (*Limits & Homing*), before the first homing: HOME ALL and the H buttons are greyed out. Start the
+      check, press a wrong switch first (it names the input that reacted), then each switch as asked. Disconnect one
+      normally closed switch: it stays *"reads as pressed"*. After the last switch homing is unlocked, also after a
+      restart. Change one home pin: homing is locked again.
+- [ ] GRBL-family board with hard limits on (`$21=1`): the same check; the first press raises alarm 1, the check goes on.
 - [ ] **HOME** X: while "seeking", press the X home switch by hand -> pull-off move, axis shows
       homed, machine X = +pulloff (homing toward -).
 - [ ] Home X again without pressing anything -> *"Homing X failed: home switch not found within 50 mm"*.
 - [ ] Hold the home switch pressed, start homing -> it backs off first; release the switch ->
       continues with the seek.
-- [ ] Axis without a home input configured -> *"Cannot home X: no home switch input is configured"*.
+- [ ] Axis without a home input configured -> *"Homing is locked: no home switch input is configured for X"*.
+- [ ] *Square the gantry when homing* on, home pins set for the axis and for A. Home the axis and press the switches by
+      hand in the order below (drivers still off, watch the messages; Max Correction 5 mm at 1.5 mm/s gives about 3 s for
+      the second switch):
+  - [ ] Axis switch (press, release when it backs off, press again and hold), then the A switch: pull-off, axis homed,
+        *Limits & Homing* shows that the A motor moved further.
+  - [ ] The same with the A switch first: the axis motor moved further.
+  - [ ] Second switch never pressed: *"Squaring X failed: ..."*, axis not homed.
 - [ ] **PROBE Z**: during the probe move touch the probe/plate input -> stops, retracts, Z offset set.
+- [ ] **PROBE Z**, *on top of workpiece*, with a quick, light touch of the clip on the tool: the axis stops, lifts and touches
+      again, and Z does not count on. If the message *"the motion board stopped, but the probe input was not seen"*
+      appears instead, note it: then `latched_steps` does not hold the trip position.
+- [ ] With motors: after **Floating-Head Z Touch-Off** and after each point of **SURFACE** probing the head really lifts, and the
+      Z readout stands still as soon as the head does. Mark the spindle position or use a dial gauge: go to Z0 afterwards.
+- [ ] With motors: after homing, the axis really moves off the switch by the pull-off distance.
+- [ ] Outside corner (all four, first in the air with the clip as the contact): around the corner, Z stays, X0 Y0 at the corner.
+- [ ] Laser on the RNR board, beam off at the source: OUT3 comes on for the pre-flow time before OUT1, and stays on for the
+      post-flow time after it: between cuts, at the end of a program, at `M0` and after **STOP**.
+- [ ] The same with a long way between two cuts: when the air goes off on the way, the axes run on evenly (the output command is
+      sent during the move) and the relay switches once, without a flicker.
+- [ ] Laser on a GRBL-family board, beam off at the source: the coolant output stays on for the post-flow time after the last cut
+      of a program, and between two cuts that are close to each other.
+- [ ] Laser, beam off at the source, every board type: **Set Next Line** on a cut in the middle, **CYCLE START**: OUT1 (or the spindle
+      output) comes on only when the head has reached the start of that cut. The same after a feed hold in a cut and after `M0`.
+- [ ] Mill spindle on the RNR board with a ramp-down time (no tool), `M0` without `M5`: the speed falls evenly after the last move, then
+      OUT1 goes off. After Cycle Start the axes wait for the ramp-up time.
+- [ ] BreakoutCut with a floating head: enter the measured **Floating Head Switch Offset**, run **Floating-Head Z
+      Touch-Off** (with motors, torch power off), then `G0 Z5`: the gap under the tip is 5 mm.
+- [ ] BreakoutCut, **Touch off before each pierce**, plasma source switched off: run a program with several holes. At each one
+      the head touches off, goes up to the pierce height (measure the gap at the first and the last hole) and only then
+      OUT1 goes on. The machine Z of the last contact agrees with the first on a flat sheet.
+- [ ] The same with the sensor unplugged: the head stops at most *Search Below Sheet* too low, the job pauses, OUT1 stays off.
+- [ ] Feed hold in a cut: OUT1 goes off at once and stays off, the axes slow down without a jerk.
 - [ ] Probe without touching -> *"Probing failed: no probe contact ..."*.
 - [ ] Hold the probe input active, start probing -> refused (*"probe is already in contact"*).
 - [ ] **[ASSUMPTION] `latched_steps` = position at probe trigger.** Compare the Z offset from two
@@ -177,6 +215,18 @@ Set all axis max velocities to ~25 % and accelerations to ~50 % for this phase.
 
 - [ ] Jog each axis (continuous + step); releasing the key/button stops smoothly. Alt-Tab away while
       jogging: the axis must stop within ~0.5 s (jog dead-man).
+- [ ] **Steps/mm Calibration** (*Motors*) on X with 100 mm: the measured move ends exactly 100 mm further on the readout,
+      STOP stops it, and after saving, TEST AGAIN gives the distance on the ruler. With a slaved A, both motors move.
+      Save a wrong value on purpose and UNDO it. The axis is no longer homed after saving.
+- [ ] Hold a jog key and press, then release Shift: the axis speeds up to its maximum and slows down again
+      without stopping; releasing the jog key with Shift still held stops it at once. Alt-Tab with both keys held.
+- [ ] MDI: Enter, type a move, Enter: it runs, and an arrow key jogs afterwards without a click. Enter, then Up / Down:
+      the commands come back and no axis moves. Holding Enter down sends the command only once.
+- [ ] Dual-Motor Gantry: jog the master axis (hold and step), zero it and home it; both motors move together, no
+      "Position corrected" message, and the A row is hidden.
+- [ ] Gantry squaring with motors, slow homing speed, hand on the E-stop. First check that each home pin belongs to the
+      switch at *that* motor (press them by hand): swapped, squaring skews the gantry up to Max Correction. Then home
+      three times and measure the squareness; the correction shown must be nearly 0 from the second time on.
 - [ ] With soft limits enabled and the machine homed: continuous jog toward a limit decelerates and
       stops at the limit (no E-stop); a program exceeding the limits is refused at Cycle Start.
 - [ ] Real homing on switches (all axes).
@@ -222,19 +272,27 @@ in [GRBL_FAMILY_PLAN.md](architecture/GRBL_FAMILY_PLAN.md) section 18; note the 
 **E-stop and alarms**
 - [ ] EMERGENCY STOP while idle: the board resets, the app is in E-stop; RESET E-STOP returns to Idle.
 - [ ] Trip a limit switch by hand (hard limits on): the app shows the alarm text and marks the axes not homed.
-- [ ] grblHAL with an E-stop input: pressing it puts the app in E-stop; reset refused while held.
+- [ ] After that limit alarm wait 5 s: the app stays connected. Release the switch, RESET E-STOP: a jog works again.
+- [ ] grblHAL with an E-stop input: pressing it puts the app in E-stop; reset refused while held; after the release
+  RESET E-STOP enables the machine. Connecting with the E-stop pressed asks to release it, then connects.
+- [ ] **Stop** during HOME ALL (low `$25`, hand on the hardwired E-stop): the axis stops at once, the axes show not homed,
+  RESET E-STOP and HOME ALL work afterwards. The same with EMERGENCY STOP.
+- [ ] Homing that does not find its switch: the message names the reason and stays on screen.
 
 **Motion (low speed, hand on the hardwired E-stop)**
 - [ ] Step jog 1 mm and 0.1 mm on every axis; the DRO matches the movement.
 - [ ] Continuous jog at 10 %, 50 % and 100 %: smooth, and stops within a few mm on release.
-- [ ] Pull the USB cable while jogging: the machine stops by itself within the lead distance (well under 10 mm).
+- [ ] Pull the USB cable while jogging: the machine stops by itself within the lead distance (0.2 s of travel
+  plus braking: about 10 mm at 3000 mm/min).
 - [ ] HOME ALL: the board homes; axes show homed; machine position 0 at the switches (or as the board defines it).
 - [ ] MDI `G0 X10 Y10` with a work offset set: the tool goes to the work position, not the board's G54.
 - [ ] Probe a plate (G38.3): contact position correct; probe miss reports "no contact" without an alarm.
 - [ ] Run a demo program with arcs, a tool change and M30: arcs smooth, M6 stops for the tool, outputs off at the end.
 - [ ] Feed hold mid-job, resume; Stop mid-job: the position is kept (no homing needed).
-- [ ] Feed override 50 % / 150 %, rapids 25 %: the board follows.
-- [ ] Laser (BreakoutCut, `$32 = 1`): test pulse at low power; framing; a short engraving with `M4`.
+- [ ] Feed override 50 % / 150 %, rapids 25 %: the board follows. Rapids still 25 % after Stop.
+- [ ] Hold a jog key at 5 % for 20 s: the speed stays the same. Tap jog keys quickly for a while: no command hangs.
+- [ ] Laser (BreakoutCut, `$32 = 1`): test pulse at low power; framing; a short engraving with `M4`; a
+  line of short G1 moves with a different `S` each runs without stops or dark spots.
 - [ ] 4th axis (grblHAL / FluidNC with A wired): the A row appears; jog A both ways at low speed (direction and
   distance match); **H** on A and HOME ALL home it; `G0 A90` in MDI turns 90; a short job with A moves.
 - [ ] Program check after homing: a program beyond the travel shows the travel warning with the board's limits; one
@@ -246,12 +304,12 @@ in [GRBL_FAMILY_PLAN.md](architecture/GRBL_FAMILY_PLAN.md) section 18; note the 
 
 | Item | GRBL 1.1 | grblHAL | FluidNC | Notes |
 |------|----------|---------|---------|-------|
-| Connect / identify | | | | |
-| `G4P0` answered only after motion ends | | | | |
-| Jog stop distance at 100 % | | | | |
-| Homing and machine position | | | | |
-| Probe contact position | | | | |
+| Connect / identify | OK, 1.1h.20190825 on an Arduino Nano (CH340), DTR on | OK, 1.1f.20261117 on an ESP32-S3 (CH343), DTR on and off | OK, 4.1.1 on an ESP32-S3 (CH343) | Bare board, 2026-12-22 |
+| `G4P0` answered only after motion ends | Yes | Yes | | Idle follows about 60 ms later |
+| Jog stop distance at 100 % | | 14.6 mm at 5000 mm/min, 500 mm/s² (from the reported position) | not measured | No motors attached |
+| Homing and machine position | Missing switch (ALARM:9), Stop and E-stop while homing OK; no successful cycle yet | `$HZ` with a wire as the switch: OK, only Z homed | Missing switch (ALARM:9), Stop and E-stop while homing OK; no successful cycle yet | No real switches or motors |
+| Probe contact position | Miss reported; contact at the start gives ALARM:4; no contact during a move yet | The contact stops the move and is reported (wire to GND) | Contact at the start is refused; probing not tested | Accuracy not measured |
 | Laser test pulse at standstill | | | | |
-| Board report saved | | | | |
-| 4th axis (A) | n/a | | | |
+| Board report saved | Content OK | | Content OK | |
+| 4th axis (A) | n/a | DRO, jog and MDI OK | DRO, jog and MDI OK | No motors attached |
 | Travel warning matches the real travel | | | | |

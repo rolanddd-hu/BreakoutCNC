@@ -110,11 +110,11 @@ void FirmwareBackend::fwSpindleSpeedChangedLocked() {
     }
 }
 
-bool FirmwareBackend::fwStartJobLocked(size_t start_seg, bool resume_in_place) {
+bool FirmwareBackend::fwStartJobLocked(size_t start_seg, JobStartMode mode) {
     mc_.job_frame_ = mc_.jobFrameLocked();
     size_t program_first = start_seg;
     std::array<double, 4> plan_start{};
-    std::vector<ToolpathSegment> prefix = mc_.buildJobPrefixLocked(start_seg, resume_in_place, program_first, plan_start);
+    std::vector<ToolpathSegment> prefix = mc_.buildJobPrefixLocked(start_seg, mode, program_first, plan_start);
 
     motion::JobRequest jr;
     jr.program = mc_.program_;
@@ -129,6 +129,8 @@ bool FirmwareBackend::fwStartJobLocked(size_t start_seg, bool resume_in_place) {
     jr.laser_z_plan = plan_start[2];
     jr.laser_dynamic = mc_.config_.laser.dynamic_power_m4;
     jr.laser_air_assist = mc_.config_.laser.auto_air_assist;
+    jr.laser_air_preflow_s = mc_.config_.laser.air_preflow_s;
+    jr.laser_air_postflow_s = mc_.config_.laser.air_postflow_s;
     jr.laser_min_duty_pct = mc_.config_.laser.min_duty_pct;
     jr.laser_max_duty_pct = mc_.config_.laser.max_duty_pct;
     jr.laser_s_max = mc_.config_.laser.s_max;
@@ -138,6 +140,8 @@ bool FirmwareBackend::fwStartJobLocked(size_t start_seg, bool resume_in_place) {
     jr.spinup_dwell_s = mc_.config_.is_mill ? mc_.config_.spindle_ramp_up_s : 0.0;
     jr.pierce_delay_override_s = mc_.telemetry_.pierce_delay_override_s;
     jr.ends_with_program_end = mc_.program_->ends_with_program_end;
+    jr.touch_off_before_pierce = mc_.touchOffBeforePierceLocked();
+    jr.pierce_ready = mc_.job_pierce_ready_;
     jr.spindle_on_at_start = mc_.telemetry_.torch_or_spindle_on;
     jr.spindle_ccw_at_start = (mc_.telemetry_.outputs_bitmask & core::OutputBit::OUT2_SpindleDir) != 0;
     jr.rpm_at_start = mc_.telemetry_.commanded_spindle_rpm;
@@ -197,6 +201,7 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
             mc_.fw_->setFeedOverride(mc_.telemetry_.feed_override_pct);
             fw_outputs_applied_ = 0xFF;
             mc_.telemetry_.active_fault_message = "Connected to " + e.text + ". Press RESET E-STOP to enable the machine.";
+            if (!mc_.fw_->selectionNote().empty()) mc_.telemetry_.active_fault_message += " " + mc_.fw_->selectionNote();
             if (mc_.telemetry_.state != ControllerState::Disconnected) mc_.telemetry_.state = ControllerState::EStop;
             break;
         }
@@ -213,6 +218,7 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
             suppress_fw_estop_ = true; // The board has already stopped
             mc_.faultLocked(e.text, link_down ? ControllerState::Disconnected : ControllerState::EStop);
             suppress_fw_estop_ = false;
+            if (!link_down && mc_.switch_check_.active) mc_.switch_check_.reset_board_at = Clock::now() + std::chrono::milliseconds(350);
             if (link_down) {
                 mc_.telemetry_.usb_connected = false;
                 mc_.telemetry_.board_connecting = false;
@@ -243,6 +249,7 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
                 mc_.telemetry_.state = mc_.restStateLocked();
                 if (!e.ok && !e.text.empty()) mc_.telemetry_.active_fault_message = e.text;
             }
+            if (mc_.telemetry_.active_fault_message == "Stopping...") mc_.telemetry_.active_fault_message = "Stopped";
             mc_.telemetry_.axis_vel_mm_min = {0.0, 0.0, 0.0, 0.0};
             break;
         }
@@ -272,24 +279,65 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
                     mc_.telemetry_.machine_pos_mm = fb.machine_pos_mm;
                     mc_.refreshWorkFrameLocked();
                     mc_.telemetry_.active_fault_message.clear();
-                } else if (mc_.telemetry_.active_fault_message.empty()) {
-                    mc_.telemetry_.active_fault_message = "Homing failed";
+                } else {
+                    for (size_t a = 0; a < 4; ++a) {
+                        if (fw_homing_mask_ == 0 || ((fw_homing_mask_ >> a) & 1U)) mc_.telemetry_.axis_homed[a] = false;
+                    }
+                    auto& msg = mc_.telemetry_.active_fault_message;
+                    if (msg == "Stopping...") msg = "Homing stopped: home the machine again";
+                    else if (msg.empty()) msg = "Homing failed";
                 }
             }
+            break;
+        case K::Recovered:
+            if (e.ok) {
+                if (enable_after_recovery_ && s == ControllerState::EStop) enableAfterReset();
+                if (!e.text.empty()) mc_.telemetry_.active_fault_message = e.text; // The board wants to be homed first
+            } else {
+                suppress_fw_estop_ = true; // Already reset; the board is still locked
+                mc_.faultLocked("Cannot reset: " + e.text);
+                suppress_fw_estop_ = false;
+            }
+            enable_after_recovery_ = false;
+            break;
+        case K::JogReset:
+            mc_.manual_spindle_requested_ = false;
+            mc_.telemetry_.torch_or_spindle_on = false;
+            mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT1_TorchOrSpindle | core::OutputBit::OUT2_SpindleDir |
+                                                core::OutputBit::OUT3_FloodCoolant | core::OutputBit::OUT4_MistCoolant);
+            mc_.telemetry_.laser_air_assist_active = false;
+            fw_outputs_applied_ = 0xFF;
+            mc_.telemetry_.active_fault_message = "The board hung while stopping a jog and was reset: spindle and coolant are off, home the machine again";
             break;
         case K::JogStopped:
             break; // updateContinuousJogLocked() ends the jog once the board is idle
         case K::JobSyncPoint: {
             const auto kind = static_cast<motion::SyncKind>(e.code);
+            if (e.auto_air_off) {
+                mc_.telemetry_.outputs_bitmask &= ~core::OutputBit::OUT3_FloodCoolant;
+                mc_.telemetry_.laser_air_assist_active = false;
+            }
             if (kind == motion::SyncKind::ToolChange) {
                 if (e.segment_index < mc_.program_->segments.size()) {
                     fwToolChangeLocked(mc_.program_->segments[e.segment_index]);
                 } else {
                     mc_.telemetry_.state = ControllerState::Idle;
                 }
+            } else if (kind == motion::SyncKind::TouchOff) {
+                // Plasma: find the sheet before the torch goes on, from where the board really is
+                const auto& fb = mc_.fw_->feedback();
+                mc_.telemetry_.machine_pos_mm = fb.machine_pos_mm;
+                for (size_t a = 0; a < 4; ++a) mc_.telemetry_.work_pos_mm[a] = fb.machine_pos_mm[a] - mc_.telemetry_.work_offset_mm[a];
+                fw_job_spindle_on_ = false;
+                mc_.beginPierceTouchOffLocked(e.segment_index, e.position_mm[2], !e.from_program);
             } else if (kind == motion::SyncKind::ProgramStop) {
                 mc_.telemetry_.state = ControllerState::PausedHold;
                 mc_.manual_spindle_requested_ = false;
+                // The board has switched it off; Cycle Start switches it on again when the program wants it
+                fw_job_spindle_on_ = false;
+                mc_.telemetry_.torch_or_spindle_on = false;
+                mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT1_TorchOrSpindle | core::OutputBit::OUT2_SpindleDir);
+                fw_outputs_applied_ = 0xFF;
                 fw_program_stop_ = true;
                 fw_resume_segment_ = e.segment_index + 1;
                 mc_.telemetry_.active_segment_index = e.segment_index;
@@ -324,6 +372,10 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
                 if (e.ok) {
                     if (mc_.program_->ends_with_program_end) {
                         mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT3_FloodCoolant | core::OutputBit::OUT4_MistCoolant);
+                    }
+                    if (e.auto_air_off) {
+                        mc_.telemetry_.outputs_bitmask &= ~core::OutputBit::OUT3_FloodCoolant;
+                        mc_.telemetry_.laser_air_assist_active = false;
                     }
                     mc_.telemetry_.active_segment_index = mc_.program_->segments.size();
                     mc_.telemetry_.segment_progress_0_to_1 = 1.0f;
@@ -450,12 +502,27 @@ bool FirmwareBackend::resetFromEStop() {
         t.active_fault_message = "Cannot reset: the board's E-stop input is still active";
         return false;
     }
+    if (fw.feedback().pins.find('F') != std::string::npos) {
+        t.active_fault_message = "Cannot reset: the board still reports a motor fault";
+        return false;
+    }
     if (cfg.vfd.enabled) {
         const auto vt = mc_.vfd_controller_.getTelemetry();
         if (vt.anyAlarm()) {
             t.active_fault_message = "Cannot reset: clear the VFD alarm first (" + vt.last_error_msg + ")";
             return false;
         }
+    }
+    if (fw.alarmNeedsReset()) {
+        // The board only accepts a soft reset now: the machine is enabled once it has answered (K::Recovered)
+        std::string err;
+        if (!fw.startRecovery(&err)) {
+            t.active_fault_message = "Cannot reset: " + err;
+            return false;
+        }
+        enable_after_recovery_ = true;
+        t.active_fault_message = kResettingBoardMessage;
+        return true;
     }
     if (fw.inAlarm()) {
         std::string err;
@@ -464,11 +531,17 @@ bool FirmwareBackend::resetFromEStop() {
             return false;
         }
     }
+    enableAfterReset();
+    return true;
+}
+
+void FirmwareBackend::enableAfterReset() {
+    auto& t = mc_.telemetry_;
     fw_outputs_applied_ = 0xFF;
     t.limit_switch_triggered = false;
     t.soft_limit_triggered   = false;
     t.active_fault_message.clear();
-    if (cfg.require_homing) {
+    if (mc_.config_.require_homing) {
         for (size_t a = 0; a < 3; ++a) {
             if (!t.axis_homed[a]) {
                 t.active_fault_message = "Machine not homed: home it before running programs in machine coordinates";
@@ -476,8 +549,20 @@ bool FirmwareBackend::resetFromEStop() {
             }
         }
     }
+    // The boards raise the alarm only at the moment a switch is pressed. With one still held they unlock, and move in
+    // both directions without stopping again
+    const auto& fb = mc_.fw_->feedback();
+    const auto& info = mc_.fw_->firmware();
+    limit_held_message_.clear();
+    if (fb.limit_active && info.hard_limits) {
+        std::string axes;
+        for (char c : fb.pins) {
+            if (c == 'X' || c == 'Y' || c == 'Z' || c == 'A') axes += axes.empty() ? std::string(1, c) : std::string(", ") + c;
+        }
+        limit_held_message_ = "Limit switch still pressed (" + axes + "): the board will not stop at it again. Jog slowly away from it";
+        t.active_fault_message = limit_held_message_;
+    }
     t.state = ControllerState::Idle;
-    return true;
 }
 
 bool FirmwareBackend::readInputs() {
@@ -508,6 +593,10 @@ bool FirmwareBackend::readInputs() {
                                  "Check the torch and press Cycle Start, or Stop.";
     }
     t.limit_switch_triggered = fb.limit_active && t.state == ControllerState::EStop;
+    if (!fb.limit_active && !limit_held_message_.empty()) {
+        if (t.active_fault_message == limit_held_message_) t.active_fault_message.clear();
+        limit_held_message_.clear();
+    }
     if (mc_.config_.operation_mode == OperationMode::Laser && !mc_.config_.is_mill) {
         t.laser_door_closed     = !fb.door_open;
         t.laser_chiller_flow_ok = true;
@@ -567,7 +656,7 @@ bool FirmwareBackend::positionKnownAfterStop() const { return false; }
 
 ResumePoint FirmwareBackend::pausedResumePoint() const {
     // After M0 / M1 the board has finished the program up to the stop: continue after it
-    return ResumePoint{fw_program_stop_, fw_program_stop_, fw_resume_segment_};
+    return ResumePoint{fw_program_stop_, fw_program_stop_, fw_resume_segment_, fw_program_stop_};
 }
 
 bool FirmwareBackend::jobSpindleFromBoard(bool& on, bool& ccw) const {
@@ -681,9 +770,9 @@ bool FirmwareBackend::startProbeMove(size_t, const std::array<double, 4>&, const
     return true;
 }
 
-bool FirmwareBackend::startJob(size_t start_seg, bool resume_in_place) {
+bool FirmwareBackend::startJob(size_t start_seg, JobStartMode mode) {
     fw_program_stop_ = false;
-    if (!fwStartJobLocked(start_seg, resume_in_place)) return false;
+    if (!fwStartJobLocked(start_seg, mode)) return false;
     mc_.telemetry_.state = ControllerState::RunningGCode;
     return true;
 }
@@ -721,6 +810,7 @@ bool FirmwareBackend::controlledStop() {
 }
 
 void FirmwareBackend::stopMotion(bool is_estop) {
+    if (is_estop) enable_after_recovery_ = false; // E-stop pressed while the board is being reset: stay stopped
     if (is_estop && !suppress_fw_estop_) {
         mc_.fw_->emergencyStop();
     } else if (!is_estop && mc_.fw_->busy()) {

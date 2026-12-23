@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <string>
 
 namespace rnr::ui {
 
@@ -949,10 +950,22 @@ void ProbePanel::renderOutsideDeck(core::IMotionController& controller, float av
     drawChunkyArrow(dl, ImVec2(right_main_tip_x + main_len, cy), ImVec2(right_main_tip_x, cy), main_sw, main_hw, main_hl);
     drawChunkyArrow(dl, ImVec2(br_right_tip.x + c_len, br_right_tip.y), br_right_tip, c_sw, c_hw, c_hl);
 
+    // Where the probe must be for a corner, and what happens (probe_outside_corner in probe_lib.lua)
+    const double clearance = controller.getConfigShared()->probe.xy_clearance_mm;
+    auto cornerTip = [clearance](const char* title, const char* side, const char* where, const char* y_edge) {
+        char buf[420];
+        std::snprintf(buf, sizeof(buf),
+                      "%s\nStart to the %s of the workpiece, at most %.1f mm (XY Clearance) %s this corner,\n"
+                      "with the tip below the upper side. Touches the %s edge, drives around the corner\n"
+                      "and touches the %s edge. Sets Work X0 Y0.",
+                      title, side, clearance, where, side, y_edge);
+        return std::string(buf);
+    };
+
     // -------------------------------------------------------------------------
     // 8 ORANGE DOTS ON THE GREY WORKPIECE BLOCKS
     renderHotspot("##OutTL", ImVec2(x0, y0), dot_r, "TL",
-                  "Outside Top-Left Corner\nProbes X+ and Y- edges sequentially to set Work X0 Y0",
+                  cornerTip("Outside Top-Left Corner", "left", "in front of", "rear").c_str(),
                   "scripts/mill/probing/outside_corner_top_left.lua", controller);
 
     renderHotspot("##OutTop", ImVec2(cx, y0), dot_r, "T",
@@ -960,7 +973,7 @@ void ProbePanel::renderOutsideDeck(core::IMotionController& controller, float av
                   "scripts/mill/probing/outside_edge_top.lua", controller);
 
     renderHotspot("##OutTR", ImVec2(x1, y0), dot_r, "TR",
-                  "Outside Top-Right Corner\nProbes X- and Y- edges sequentially to set Work X0 Y0",
+                  cornerTip("Outside Top-Right Corner", "right", "in front of", "rear").c_str(),
                   "scripts/mill/probing/outside_corner_top_right.lua", controller);
 
     renderHotspot("##OutLeft", ImVec2(x0, cy), dot_r, "L",
@@ -972,7 +985,7 @@ void ProbePanel::renderOutsideDeck(core::IMotionController& controller, float av
                   "scripts/mill/probing/outside_edge_right.lua", controller);
 
     renderHotspot("##OutBL", ImVec2(x0, y1), dot_r, "BL",
-                  "Outside Bottom-Left Corner\nProbes X+ and Y+ edges sequentially to set Work X0 Y0",
+                  cornerTip("Outside Bottom-Left Corner", "left", "behind", "front").c_str(),
                   "scripts/mill/probing/outside_corner_bottom_left.lua", controller);
 
     renderHotspot("##OutBottom", ImVec2(cx, y1), dot_r, "B",
@@ -980,7 +993,7 @@ void ProbePanel::renderOutsideDeck(core::IMotionController& controller, float av
                   "scripts/mill/probing/outside_edge_bottom.lua", controller);
 
     renderHotspot("##OutBR", ImVec2(x1, y1), dot_r, "BR",
-                  "Outside Bottom-Right Corner\nProbes X- and Y+ edges sequentially to set Work X0 Y0",
+                  cornerTip("Outside Bottom-Right Corner", "right", "behind", "front").c_str(),
                   "scripts/mill/probing/outside_corner_bottom_right.lua", controller);
 
     ImGui::SetCursorScreenPos(ImVec2(card_pos.x, card_pos.y + card_h + 8.0f));
@@ -1198,7 +1211,7 @@ void ProbePanel::renderInsideDeck(core::IMotionController& controller, float ava
                   "scripts/mill/probing/inside_edge_left.lua", controller);
 
     renderHotspot("##InRight", ImVec2(px1, cy), dot_r, "InR",
-                  "Inside Right Wall (X+)\nProbes toward X- wall to set Work X0",
+                  "Inside Right Wall (X+)\nProbes toward X+ wall to set Work X0",
                   "scripts/mill/probing/inside_edge_right.lua", controller);
 
     // Bottom Row:

@@ -6,6 +6,29 @@
 #include <memory>
 
 namespace rnr::ui {
+namespace {
+
+struct Emulated {
+    const char* board_id;
+    const char* transport;
+    test::FakeGrbl::Flavour flavour;
+};
+const Emulated kBoards[] = {
+    {board::kGrblBoardId,    "fake-grbl",    test::FakeGrbl::Flavour::Grbl11},
+    {board::kGrblHalBoardId, "fake-grblhal", test::FakeGrbl::Flavour::GrblHal},
+    {board::kFluidNcBoardId, "fake-fluidnc", test::FakeGrbl::Flavour::FluidNC},
+};
+// One emulated board per flavour, alive for the whole run (reconnecting keeps its position, like a powered board)
+std::shared_ptr<test::FakeGrbl> boards[3];
+
+} // namespace
+
+test::FakeGrbl* fakeBoard(const std::string& board_id) {
+    for (size_t i = 0; i < 3; ++i) {
+        if (board_id == kBoards[i].board_id) return boards[i].get();
+    }
+    return nullptr;
+}
 
 std::string fakeBoardSettingsFile(const std::string& normal_file) {
     const size_t dot = normal_file.rfind('.');
@@ -16,18 +39,6 @@ std::string fakeBoardSettingsFile(const std::string& normal_file) {
 void enterFakeBoardMode(config::PersistentSettings& settings, bool mill) {
     core::MachineController::setHardwareAccessEnabled(false);
 
-    struct Emulated {
-        const char* board_id;
-        const char* transport;
-        test::FakeGrbl::Flavour flavour;
-    };
-    static const Emulated kBoards[] = {
-        {board::kGrblBoardId,    "fake-grbl",    test::FakeGrbl::Flavour::Grbl11},
-        {board::kGrblHalBoardId, "fake-grblhal", test::FakeGrbl::Flavour::GrblHal},
-        {board::kFluidNcBoardId, "fake-fluidnc", test::FakeGrbl::Flavour::FluidNC},
-    };
-    // One emulated board per flavour, alive for the whole run (reconnecting keeps its position, like a powered board)
-    static std::shared_ptr<test::FakeGrbl> boards[3];
     for (size_t i = 0; i < 3; ++i) {
         if (!boards[i]) {
             boards[i] = std::make_shared<test::FakeGrbl>(kBoards[i].flavour);

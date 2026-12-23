@@ -175,12 +175,48 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
         }
     }
 
+    // Plasma with a touch-off before each pierce: work Z 0 becomes the sheet surface, so a pierce at Z 0 or below would
+    // fire the torch in the sheet
+    if (cfg.probe.touch_off_before_pierce && !cfg.is_mill && cfg.operation_mode == OperationMode::Plasma) {
+        LineTally tally;
+        double first_z = 0.0;
+        bool was_on = false;
+        const auto& fr = in.frame;
+        for (size_t i = in.start_segment; i < segs.size(); ++i) {
+            const auto& s = segs[i];
+            const bool on = (s.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0 &&
+                            s.type != SegmentType::ToolChange && s.type != SegmentType::ProgramStop;
+            const bool pierce = on && !was_on;
+            was_on = on;
+            if (!pierce || i == 0) continue; // The first segment: where the torch is then (checked at the pierce)
+            double z = planner::TrajectoryPlanner::transformTarget(segs[i - 1], fr)[2];
+            if (fr.enabled) {
+                z += fr.workspace_offsets[std::min<uint8_t>(fr.plan_workspace, 5)][2] -
+                     fr.workspace_offsets[std::min<uint8_t>(s.workspace_index, 5)][2] -
+                     planner::TrajectoryPlanner::toolLengthFor(s, fr);
+            }
+            if (z >= ProbeConfig::kMinPierceHeightMm) continue;
+            if (!tally.found) first_z = z;
+            tally.add(s.gcode_line);
+        }
+        if (tally.found) {
+            char buf[60];
+            std::snprintf(buf, sizeof(buf), "The torch fires at Z %.2f. ", first_z);
+            block(tally.first_line,
+                  std::string(buf) + "With \"Touch off before each pierce\" Z 0 is the sheet surface: the program needs a "
+                                     "pierce height above it before M3." + moreText(tally.extra_lines, "line", "lines"),
+                  lineText(tally.first_line) + " fires the torch at or below the sheet surface (Z 0), and \"Touch off before "
+                                               "each pierce\" is on");
+        }
+    }
+
     // Soft limits of homed axes: every programmed point, with the offsets the job would start with
     std::array<bool, 4> soft_use{};
     std::array<double, 4> soft_lo{}, soft_hi{};
     bool any_soft = false;
     for (size_t a = 0; a < 4; ++a) {
-        soft_use[a] = cfg.axes[a].soft_limits_enabled && in.homed[a];
+        soft_use[a] = cfg.axes[a].soft_limits_enabled && in.homed[a] &&
+                      !(a == 3 && cfg.gantryMasterAxis() >= 0); // A slaved A is protected by its master's limits
         soft_lo[a] = cfg.axes[a].soft_limit_min_mm;
         soft_hi[a] = cfg.axes[a].soft_limit_max_mm;
         any_soft = any_soft || soft_use[a];
@@ -224,7 +260,7 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
         for (size_t a = 0; a < 4; ++a) {
             vmax[a] = board_rates ? in.board.max_rate_mm_min[a] / 60.0 : planner::TrajectoryPlanner::axisVelocityLimit(cfg, a);
         }
-        if (const int master = cfg.gantryMasterAxis(); master >= 0 && !in.board.known) {
+        if (const int master = cfg.gantryMasterAxis(); master >= 0) {
             vmax[master] = std::min(vmax[master], vmax[3]);
         }
         const bool laser_locks_z = cfg.operation_mode == OperationMode::Laser && !cfg.is_mill && cfg.laser.ignore_z_motion;
@@ -334,7 +370,7 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
     }
 
     // A slaved A motor follows its master: programmed A moves are not made (RNR; firmware boards gang motors themselves)
-    if (const int master = cfg.gantryMasterAxis(); master >= 0 && !in.board.known) {
+    if (const int master = cfg.gantryMasterAxis(); master >= 0) {
         LineTally tally;
         for (size_t i = in.start_segment; i < segs.size(); ++i) {
             const auto& s = segs[i];
@@ -373,6 +409,19 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
                     out.warnings.push_back({ProgramIssueKind::Warning, sd.tally.first_line,
                                             std::string(buf) + moreText(sd.tally.extra_lines, "line", "lines")});
                 }
+            }
+        }
+        // Laser mode switches the spindle output off during rapids and lets M4 follow the feed: wrong for a spindle or
+        // a plasma torch. An app-driven VFD spindle is not on that output.
+        const bool laser_job = !cfg.is_mill && cfg.operation_mode == OperationMode::Laser;
+        if (in.board.laser_mode && !laser_job && !(cfg.is_mill && cfg.vfd.enabled)) {
+            for (size_t i = in.start_segment; i < segs.size(); ++i) {
+                if (!(segs[i].outputs_mask & OutputBit::OUT1_TorchOrSpindle)) continue;
+                out.warnings.push_back({ProgramIssueKind::Warning, segs[i].gcode_line,
+                                        in.board.name + std::string(" is in laser mode ($32 = 1): it switches the ") +
+                                            (cfg.is_mill ? "spindle" : "torch") +
+                                            " off during rapids. Set $32 = 0 in Board Settings."});
+                break;
             }
         }
         // Custom outputs the board does not have (M64 / M65 P<n> are left out)

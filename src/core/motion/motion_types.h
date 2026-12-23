@@ -65,9 +65,11 @@ struct PathEvent {
         JobSyncPoint,   // The job reached a segment the core has to handle (tool change, program stop, spindle)
         JobFinished,    // ok = ran to the end; false = stopped
         JogStopped,
+        JogReset,       // The board hung while stopping a jog and was reset: spindle and coolant are off. JogStopped follows
         Fault,          // text = message, code = firmware alarm number (0 = other), position_lost
         Message,        // [MSG:] feedback worth showing
         SettingsChanged,
+        Recovered,      // startRecovery() finished: ok = the board is ready; false: text says why it is still locked
     } kind = Kind::Message;
     bool        ok = true;
     bool        position_lost = false;
@@ -78,6 +80,9 @@ struct PathEvent {
     // JobSyncPoint of kind SpindleChange: the spindle state the program asks for
     bool        spindle_on = false, spindle_ccw = false;
     uint16_t    spindle_rpm = 0;
+    // JobSyncPoint: position_mm is the end of the last move; false: the segment is an approach move, not the program's
+    bool        from_program = false;
+    bool        auto_air_off = false; // JobFinished, JobSyncPoint: laser job with auto air assist, the air is off now
 };
 
 struct MoveRequest {

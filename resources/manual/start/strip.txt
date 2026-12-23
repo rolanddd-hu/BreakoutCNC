@@ -1,0 +1,28 @@
+# Output and input strip
+keywords: bottom strip bar outputs inputs out1 in1 lamps indicators simulate switch relay coolant flood mist diagnostics fps ackseq tick terminals
+
+The strip at the bottom shows every output and input of the board with its function. The picture is cut in two: in the window it is one line.
+
+image: start_strip.png
+@ 76,14,88,17 | left bottom 4 | Output on | Orange. Click to switch it.
+@ 172,14,101,17 | left top 3 | Output off | The name shows what the output does.
+@ 691,14,85,17 | right top 4 | Input on | Green while the signal is there.
+@ 39,70,121,17 | left | Input off | Hover over it for the details.
+@ 829,64,104,29 | right | Diagnostics | Opens a report for a problem.
+
+## Outputs
+
+- A click switches the output on or off while the machine is idle. The tooltip tells you what it does.
+- The functions are chosen under Settings, Inputs & Outputs. Custom names are shown here too.
+
+## Inputs
+
+- In the simulator a click on an input acts like the real switch. Use it to try a limit switch, the probe or an interlock.
+- On a real machine the inputs only show their state. Use them to test your switches: press one by hand and watch the strip.
+- In a narrow window only the pin numbers are shown. Inputs that are in use are blue.
+
+note: GRBL-family boards show their own terminals here: the limit switches, probe, door, feed hold, cycle start and reset. Their functions are fixed by the board.
+
+warning: Switching an output starts what is connected to it, for example the spindle or the torch. Keep clear of the tool.
+
+see: io/outputs, io/inputs, help/diagnostics

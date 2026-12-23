@@ -1,0 +1,28 @@
+# Your first job
+keywords: first job run program steps how to start work zero load home touch off cycle start restart
+
+From the workpiece on the table to the finished part.
+
++ **Reset the E-stop.** After every start the machine is in E-stop: press **RESET E-STOP**.
++ **Home the machine.** Press **HOME ALL**. Without home switches skip this step.
++ **Load the program.** Press **Load File** or drop the file on the window. Look at the drawing and at **Part Bounds**: is the size right?
++ **Read the program check.** Red messages above the lines must be solved first.
++ **Set the work zero in X and Y.** Jog the tool over the zero point of the workpiece, then press **Zero X** and **Zero Y**.
++ **Set the work zero in Z.** Press **PROBE Z** with the touch plate, or jog down until the tool just touches and press **Zero Z**.
++ **Look around.** Clamps out of the way? Clip and plate removed? Hand near the E-stop?
++ **Press CYCLE START.**
+
+## During the job
+
+- **FEED HOLD** pauses, **CYCLE START** continues.
+- The feed override changes the speed at once.
+- At a tool change the program waits for you.
+- `Esc` or **EMERGENCY STOP** stops everything.
+
+## Something went wrong in the middle?
+
+You can start again from a later line: select it, press **Set Next Line**, then **CYCLE START**. See *Program panel*.
+
+tip: Run a new program once in the air: set the Z zero well above the workpiece, watch the movement, then set the real zero.
+
+see: dro/position, dro/probe_z, program/panel, program/run

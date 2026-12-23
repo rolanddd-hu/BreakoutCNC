@@ -1,0 +1,38 @@
+# Initial Height Sensing
+keywords: ihs initial height sensing ohmic floating head switch offset search speed touch off before each pierce search below sheet probe input
+
+Before a pierce the torch must know where the sheet is. It goes down until a switch or the contact with the sheet reacts.
+
+image: cut_ihs.png
+@ 23,46,125,23 | left top 4 | State now | Changes to **contact** when it reacts.
+@ 307,49,81,17 | right top 4 | Test button | Only in the simulator.
+@ 18,77,318,29 | left | Input | Where the switch is connected.
+@ 18,112,219,29 | right | Active low | Ticked: active when the input is off.
+@ 18,202,74,29 | left | Switch offset | Way between touching and switching.
+@ 18,294,74,29 | right top 4 | Search speed | How fast it goes down.
+@ 18,335,204,29 | left | Before each pierce | Also during the program.
+@ 18,370,74,29 | right bottom 4 | Search depth | Gray: only used with the box above.
+
+## Two ways to sense
+
+= Ohmic | The nozzle touches the sheet and closes a circuit. Offset **0**.
+= Floating head | The torch is pushed up in its holder until a switch reacts. This way is the offset.
+
+## Measure the offset of a floating head
+
++ Jog down until the tip just touches the sheet. Press **Zero Z**.
++ Jog down in steps of 0.1 mm until the state changes to **contact**.
++ The Z readout without its minus sign is the offset.
+
+## Touch off before each pierce
+
+Right for thin or warped sheets. In front of every torch start the head goes down, Z 0 is set at the sheet, and the torch fires at the pierce height of the program.
+
+- The program needs Z 0 at the sheet and must go to a height above it before `M3`. Otherwise it does not start.
+- Press **Floating-Head Z Touch-Off** once before the first program.
+- No contact within **Search Below Sheet**: the program pauses and the torch does not fire. **CYCLE START** tries again.
+- It is not done in a dry run.
+
+warning: Keep **Search Below Sheet** small, 5 to 10 mm. With a broken switch the torch is pushed that far into the sheet.
+
+see: cut/torch, cut/thc, probe/settings

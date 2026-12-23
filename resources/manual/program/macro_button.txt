@@ -1,0 +1,25 @@
+# Add your own macro button
+keywords: add custom macro button label name path lua file color colour custom browse edit
+
+The **+** in *Scripts & Macros* opens this dialog. **Edit Button...** in the right-click menu opens the same one for an existing button.
+
+image: program_macro_button.png
+@ 8,107,463,29 | left | Name | The text on the button. Keep it short.
+@ 8,174,371,29 | left top 4 | Script file | The Lua file that the button runs.
+@ 387,174,85,29 | right | Browse | Choose the file.
+@ 94,217,82,29 | left bottom 14 | Own color | Tick it to choose a color.
+@ 237,217,69,32 | right | Preview | How the button will look.
+@ 8,278,130,32 | left bottom 4 | Add | Gray until name and file are filled in.
+@ 146,278,90,32 | right | Cancel | Closes the dialog without a new button.
+
+## Scripts that come with the application
+
+They are in the folder `scripts` next to the application, sorted by machine:
+
+= scripts/mill | Tool change, homing, warm-up, parking and all probing routines of BreakoutMill
+= scripts/cut | Homing, touching off the sheet and the offset of a laser pointer
+= scripts/macros | Scripts for your own M codes: `M100` in the MDI line runs `M100.lua`. The two that are there switch a clamp on OUT2.
+
+tip: Copy a script before you change it, and keep the copy under another name. An update of the application can replace the original.
+
+see: program/scripts, program/lua_guide

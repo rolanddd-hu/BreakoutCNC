@@ -1,0 +1,23 @@
+# Jog in steps
+keywords: jog step increment incremental distance 0.01 0.1 1 10 mm inch precise edge finding degrees
+
+In **STEP INCREMENT** each click or key press moves an axis by a set distance. Use it to approach an edge or a surface.
+
+image: dro_jog_step.png
+@ 27,71,380,34 | left | Step size | The distance of one press. The blue one is active.
+@ 27,119,380,29 | left | Jog speed | Also sets how fast the steps run.
+@ 27,162,70,200 | left | A axis | The step counts in degrees here: 10 mm gives 10 degrees.
+@ 217,30,190,34 | right | Step increment | Selected here: one step per press.
+@ 117,162,200,200 | right top | X and Y | One click, one step. The joystick is off in this mode.
+@ 337,162,70,200 | right | Z axis | One step up or down.
+@ 27,376,380,38 | right | Stop jog | Ends a step that is still running.
+
+## Step sizes
+
+= Millimetres | 0.01, 0.1, 1.0 and 10 mm
+= Inches | 0.001, 0.01, 0.1 and 1.0 in
+= A axis | The same number in degrees: 0.01 to 10, or 0.001 to 1 with inches
+
+tip: You do not have to change the mode for a single step: in **CONTINUOUS HOLD** hold `Ctrl` and press a jog key.
+
+see: dro/jog_continuous, dro/position

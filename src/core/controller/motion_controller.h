@@ -18,6 +18,7 @@
 
 #include "core/controller/machine_config.h"
 #include "core/controller/surface_height_map.h"
+#include "core/controller/switch_check.h"
 #include "core/controller/telemetry.h"
 #include "core/controller/toolpath_segment.h"
 
@@ -34,6 +35,9 @@ struct BoardReport {
     bool        running = false;
     std::string text;
 };
+
+// Fault message while a GRBL-family board is reset after a limit alarm; the machine is enabled when it has answered
+inline constexpr const char* kResettingBoardMessage = "Resetting the board...";
 
 // ============================================================================
 // Abstract Motion Controller Interface (Implemented by RnRController)
@@ -99,6 +103,8 @@ public:
     virtual void frameBoundingBox() = 0;
     virtual void setAirAssist(bool enabled) = 0;
     virtual void setRedPointer(bool enabled) = 0;
+    // Laser: work X0 Y0 where the red dot is (the beam is then at the offset of the red dot)
+    virtual void zeroWorkAtRedDot() = 0;
 
     // Huanyang VFD RS485 Inverter
     virtual void setHuanyangVfdConfig(const HuanyangVfdConfig& config) = 0;
@@ -115,6 +121,11 @@ public:
     virtual void homeAllAxes() = 0;
     virtual void homeAxisBuiltIn(core::Axis axis) { homeAxis(axis); }
     virtual void homeAllAxesBuiltIn() { homeAllAxes(); }
+    // End stop check: homing is refused until every home / limit switch was pressed by hand once and seen to work.
+    // Runs in E-stop. all = false: only the switches not checked yet.
+    virtual bool startSwitchCheck(bool all) { (void)all; return false; }
+    virtual void cancelSwitchCheck() {}
+    virtual SwitchCheckStatus getSwitchCheck() const { return {}; }
     virtual void probeAxis(core::Axis axis, double max_travel_mm, double feed_mm_min) = 0;
     virtual void probeZWithToolSetter() = 0;
     virtual void probeWorkAxisEdge(core::Axis axis, bool positive_dir) = 0;

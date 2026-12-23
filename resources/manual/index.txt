@@ -1,0 +1,117 @@
+> First steps
+  start/safety
+  start/window
+  start/first_setup
+  start/run_job
+  start/keyboard
+> The window
+  start/titlebar
+  start/minimal
+  start/status
+  start/strip
+  start/search
+> Position and jog
+  dro/position
+  dro/jog_continuous
+  dro/joystick
+  dro/jog_step
+  dro/probe_z
+  dro/alarm
+> Program
+  program/view
+  program/view_2d
+  program/view_options
+  program/panel
+  program/check
+  program/run
+  program/mdi
+  program/toolchange
+  > G-code
+    program/gcodes
+    program/mcodes
+> Scripts and macros
+  program/scripts
+  program/macro_button
+  program/questions
+  program/lua_guide
+> Settings
+  > Spindle and feed
+    spindle/feed
+    spindle/ramp
+    spindle/grbl
+  > Connection
+    connection/board
+    connection/rnr
+    connection/simulator
+    connection/serial
+    connection/network
+    connection/grbl_settings
+    connection/fluidnc
+    connection/console
+  > Huanyang VFD
+    vfd/setup
+    vfd/safety
+    vfd/live
+  > Tools
+    tools/change
+    tools/table
+  > Probing
+    probe/settings
+    probe/probe_z
+    probe/outside
+    probe/inside
+    probe/center
+    probe/surface
+    probe/surface_run
+    probe/surface_result
+  > Work offsets
+    offsets/cards
+    offsets/set
+  > Camera and remote view
+    camera/camera
+    camera/offset
+    camera/fov
+    camera/overlay
+    camera/remote
+  > Inputs and outputs
+    io/outputs
+    io/inputs
+  > Limits and homing
+    limits/endstops
+    limits/estop_homing
+    limits/axis
+    limits/gantry
+    limits/corners
+  > Motors
+    motors/units
+    motors/axis
+    motors/gantry
+    motors/calibration_setup
+    motors/calibration_result
+    motors/calibration_saved
+  > Import from Mach3
+    mach3/import
+    mach3/report
+    mach3/stage1
+    mach3/stage2
+    mach3/stage3
+    mach3/stage4
+    mach3/stage5
+> BreakoutCut
+  cut/window
+  > Plasma
+    cut/job
+    cut/torch
+    cut/ihs
+    cut/thc
+    cut/thc_board
+  > Laser
+    laser/job
+    laser/power
+    laser/framing
+    laser/pointer
+    laser/air
+    laser/interlocks
+> Help
+  help/trouble
+  help/diagnostics

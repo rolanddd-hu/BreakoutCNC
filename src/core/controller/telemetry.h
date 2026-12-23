@@ -25,6 +25,11 @@ enum class ControllerState : uint8_t {
 };
 
 struct TelemetrySnapshot {
+    // A program is running: moving, in a dwell, or touching off before a plasma pierce
+    bool jobRunning() const noexcept {
+        return state == ControllerState::RunningGCode || state == ControllerState::DwellPierce || pierce_touch_off_active;
+    }
+
     bool            usb_connected     = false; // The selected board is connected (USB, serial or network)
     // Board
     std::string     board_id;                  // Selected board (BoardRegistry id)
@@ -50,6 +55,10 @@ struct TelemetrySnapshot {
     std::array<double, 4> work_pos_mm     = {0.0, 0.0, 0.0, 0.0};
     std::array<double, 4> axis_vel_mm_min = {0.0, 0.0, 0.0, 0.0};
     std::array<bool, 4>   axis_homed      = {false, false, false, false};
+    bool                  homing_locked   = false; // Homing is refused: not every end stop has been checked
+    // Last homing that squared the gantry: how far the slaved A motor moved further (+) or less (-) than its master
+    bool                  gantry_squared  = false;
+    double                gantry_square_correction_mm = 0.0;
 
     // Work Coordinate Systems (G54 - G59)
     uint8_t                              active_workspace = 0; // 0=G54, 1=G55, ..., 5=G59
@@ -117,6 +126,7 @@ struct TelemetrySnapshot {
 
     // Mill / Plasma Touch Probe (G31) Live Telemetry
     bool                  probe_contact_active    = false;
+    bool                  pierce_touch_off_active = false; // A plasma job is searching for the sheet before a pierce
     std::array<double, 4> last_probed_work_pos_mm = {0.0, 0.0, 0.0, 0.0};
     bool                  last_probe_hit          = false; // Result of the last probeRaw() move (true = contact)
 

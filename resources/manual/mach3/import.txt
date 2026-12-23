@@ -1,0 +1,27 @@
+# Import a Mach3 profile
+keywords: mach3 migrate import xml profile browse sample native units fold reversed soft limits swap transfer settings
+
+Did the machine run with Mach3 before? The import reads its profile and takes over most of the settings. Open it with **MIGRATE FROM MACH3 XML...** in the section *Motors*.
+
+image: mach3_import.png
+@ 27,75,152,27 | left top 4 | Choose the file | Usually `C:\Mach3\Mach3Mill.xml`
+@ 186,75,126,27 | right top 4 | Sample | Shows an import without a file.
+@ 319,75,178,27 | right top 14 | Only the test | For a machine that is already set up.
+@ 27,147,306,25 | left | Units | Change it only when Mach3 was set wrong.
+@ 27,178,255,25 | right | Reversed | Mach3 can turn an axis round in two places. Leave it on.
+@ 27,208,196,25 | left | Soft limits | Corrects swapped values. Leave it on.
+@ 34,295,575,128 | right | What is taken over | A short list, until a file is loaded.
+@ 399,673,539,29 | right | Cancel | Nothing changes.
+
+## Find the profile
+
++ Look at the icon with which you start Mach3. Its name is the name of the profile, for example **Mach3Mill**.
++ The file has the same name and is in the folder `C:\Mach3`.
++ Copy it to a USB stick when the new PC is another one.
+
+## Not taken over
+
+- Screens, brains and macros (`M*.m1s`). Write the macros again as Lua scripts.
+- Plugins other than the ones for the RNR board and the Huanyang VFD
+
+see: mach3/report, mach3/stage1, program/lua_guide

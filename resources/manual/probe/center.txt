@@ -1,0 +1,33 @@
+# Find a center
+keywords: probe center centre hole bore boss cylinder slot groove web rib middle midpoint xy zero circle
+
+Finds the middle of a hole, a round part, a slot or a bar and sets the work zero there. Blue is the way of the probe, the arrows show where it touches.
+
+image: probe_center.png
+@ 266,6,86,32 | right top 4 | Center | The tab with the six routines.
+@ 103,88,22,22 | left dot | Bar, Y | From front and rear. Sets **Y 0**.
+@ 324,88,22,22 | right dot | Bar, X | From left and right. Sets **X 0**.
+@ 103,204,22,22 | left dot | Slot, Y | Inside, front and rear wall. Sets **Y 0**.
+@ 324,204,22,22 | right dot | Slot, X | Inside, left and right wall. Sets **X 0**.
+@ 103,320,22,22 | left dot | Round part | From four sides. Sets **X 0 and Y 0**.
+@ 324,320,22,22 | right dot | Hole | Inside, four points. Sets **X 0 and Y 0**.
+
+## Where to start
+
+= Hole and slot | Jog the probe **inside**, near the middle, with the tip below the upper edge.
+= Bar and round part | Jog the probe **above** the middle, only a little higher than the upper side. It drives outward, goes down by **Z Probe Depth** and comes back to the edge.
+
+## Enter the size first
+
+Under *Probe Settings*:
+
+= Hole Bore Hint | About the diameter of the hole
+= Approx Workpiece X and Y | About the width of the slot, the bar or the round part
+
+The size does not have to be exact, but it must be right within a few millimetres.
+
+warning: With a size that is too small the probe goes down **on** the part instead of beside it. Measure with a ruler before you start.
+
+tip: The log in *Scripts & Macros* shows the measured diameter or width.
+
+see: probe/settings, probe/outside, probe/inside

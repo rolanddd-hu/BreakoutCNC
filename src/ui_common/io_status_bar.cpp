@@ -144,7 +144,7 @@ void IoStatusBar::renderTopBar(
     // State badge
     ImGui::SameLine(ImGui::GetWindowWidth() - 370.0f);
     char badge_buf[48];
-    const char* badge_txt = stateToString(telemetry.state);
+    const char* badge_txt = telemetry.pierce_touch_off_active ? "TOUCH-OFF (IHS)" : stateToString(telemetry.state);
     ImVec4 badge_col = stateToColor(telemetry.state);
     if (telemetry.spindle_ramping_up) {
         std::snprintf(badge_buf, sizeof(badge_buf), "SPINDLE RAMP (%3.0f%%)", telemetry.spindle_speed_pct);
@@ -217,7 +217,7 @@ void IoStatusBar::renderStatusAndEStopCard(
 
     // Controller State Diagnostic Display (Recessed LCD status gauge - not a clickable button)
     char badge_buf[48];
-    const char* badge_txt = stateToString(telemetry.state);
+    const char* badge_txt = telemetry.pierce_touch_off_active ? "TOUCH-OFF (IHS)" : stateToString(telemetry.state);
     ImVec4 badge_col = stateToColor(telemetry.state);
     if (telemetry.spindle_ramping_up) {
         std::snprintf(badge_buf, sizeof(badge_buf), "SPINDLE RAMP (%3.0f%%)", telemetry.spindle_speed_pct);

@@ -2,6 +2,8 @@
 #include "core/controller/motion_controller.h"
 #include "core/gcode/gcode_parser.h"
 #include "core/controller/program_check.h"
+#include "ui_common/mdi_history.h"
+#include "imgui.h"
 #include <memory>
 #include <string>
 #include <functional>
@@ -93,6 +95,10 @@ private:
     int    scroll_to_top_frames_        = 0;
     bool   show_spindle_warning_modal_  = false;
     char   mdi_input_buf_[256]{};
+    MdiHistory mdi_history_;         // Up / Down in the MDI field
+    bool   mdi_focus_ = false;       // Put the keyboard into the field (opened with Enter, or the command was refused)
+    bool   mdi_enter_held_ = false;  // This press of Enter has done its work: its key repeat must not send anything
+    static int mdiInputCallback(ImGuiInputTextCallbackData* data);
     char   go_to_buf_[32]{};
     std::string go_to_error_;                // Shown until the go-to text is edited
     bool   scroll_to_line_requested_    = false;

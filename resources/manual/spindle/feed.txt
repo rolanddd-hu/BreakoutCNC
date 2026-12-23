@@ -1,0 +1,33 @@
+# Spindle & Feed
+keywords: spindle speed rpm start stop m3 m5 0-10 v output commanded reset feed override act feed cmd slider percent faster slower ramp
+
+Starts the spindle by hand and changes the spindle speed and the feed, also while a job runs.
+
+image: spindle_feed.png
+@ 133,51,89,23 | right top 4 | Speed control | Here the 0-10 V output of the board.
+@ 18,85,413,38 | left | Start / stop | Green: the spindle turns. Click to stop it.
+@ 13,127,211,23 | right | Commanded speed | What the spindle should reach.
+@ 18,154,48,28 | left | Reset | Back to the speed of the program.
+@ 130,154,246,29 | right bottom 4 | Speed | Drag it. **-500** and **+500** change it in steps.
+@ 13,202,424,29 | left | Ramp times | Opens the start and stop times.
+@ 17,296,182,57 | left | Feed now | **ACT**: real feed. **CMD**: the F of the program.
+@ 208,296,224,57 | right | Presets | Blue is active. Orange **100%** goes back to normal.
+@ 18,392,413,29 | left | Feed override | Makes the program slower or faster, 20 to 200 %.
+
+## Spindle
+
+- The button does the same as M3 and M5. The program can start and stop the spindle too.
+- The text next to **SPINDLE CONTROL** tells you which way the speed goes: **0-10 V output**, the board's own output (**M3 S**, on GRBL-family boards) or the **VFD** over its cable.
+- When you change the speed of a running program, **Reset** turns orange. Click it to use the S of the program again.
+
+## Feed override
+
+= 100% | Exactly the feed of the program
+= 50% | Half as fast
+= 150% | One and a half times as fast, as in the picture
+
+The value is orange as long as it is not 100 %. It only changes feed moves. Rapid moves (G0) keep their speed.
+
+warning: **Start spindle (M3)** starts the spindle at once. Keep clear of the tool, and take the chuck key out first.
+
+see: spindle/ramp, spindle/grbl, vfd/setup, program/run

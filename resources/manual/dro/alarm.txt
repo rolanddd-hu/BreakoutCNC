@@ -1,0 +1,29 @@
+# Alarm and Limit Override
+keywords: alarm e-stop estop emergency stop limit switch hard limit soft limit override reset jog off fault message red
+
+When the machine stops for safety, a red box appears below the jog pads. It says why, and helps you off a limit switch.
+
+image: dro_alarm.png
+@ 8,14,434,51 | left top | Reason | Why the machine stopped.
+@ 18,40,242,19 | left | Limit Override | Lets you jog off a pressed limit switch.
+@ 8,138,213,64 | left | Cycle start | Locked until the E-stop is reset.
+@ 8,107,434,26 | right | Status | The state of the machine in a few words.
+@ 229,138,213,64 | right | Reset E-stop | Makes the machine ready again. In normal use the **EMERGENCY STOP** button is here.
+
+## Get off a limit switch
+
++ Look which switch is pressed and in which direction the axis must move.
++ Tick **Limit Override**.
++ Press **RESET E-STOP**.
++ Set a low jog speed and jog the axis off the switch. Watch the direction.
++ Untick **Limit Override** and home the machine.
+
+warning: With **Limit Override** on, neither the limit switches nor the soft limits stop the machine. Every new E-stop turns it off.
+
+## Good to know
+
+- `Esc` triggers the E-stop while the machine moves, whichever window or field is active. At rest it does so when no list or text field is open.
+- After an E-stop during a movement the position can be wrong. The message then asks you to home again.
+- The check box is missing on boards that handle their limit switches themselves (GRBL family).
+
+see: limits/endstops, limits/axis, start/status

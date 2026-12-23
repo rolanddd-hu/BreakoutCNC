@@ -1,0 +1,40 @@
+# Program panel
+keywords: program panel gcode g-code listing lines load file open edit drop drag next line set next line go to line start from here restart middle resume rewind stop feed hold file name length pierces
+
+Shows the lines of the program and the buttons to load, start in the middle, pause and stop.
+
+image: program_panel.png
+@ 7,7,101,31 | left top 4 | Stop / rewind | Stops. Press again: line 1.
+@ 116,7,101,31 | left bottom 5 | Feed hold | Pauses with a smooth stop.
+@ 224,7,101,31 | right top 4 | Set next line | The job starts at the line you selected.
+@ 428,10,483,21 | right | Next line, file name | Also the pierces and the length.
+@ 333,10,92,27 | right bottom 5 | Go to line | Type a number and press `Enter`.
+@ 8,166,884,20 | left | Next line | Marked with **>**. Here the job begins.
+@ 7,295,103,26 | left | Load file | Opens a program.
+@ 118,295,103,26 | left bottom 4 | Edit file | Opens it in your text editor.
+@ 228,295,680,26 | right | MDI line | Sends a single command.
+
+## Load a program
+
+- Press **Load File**, drop the file on the window, or open it with the application.
+- Large programs load in the background. You can go on working meanwhile.
+- The last program is opened again at the next start.
+- When the file changes on the disk, for example after a new export from your CAM program, it is loaded again by itself. This does not happen during a job.
+
+## Start in the middle
+
++ Click the line, or type its number into **Go to line**. `N640` looks for that N number.
++ Press **Set Next Line**. The **>** mark moves to the line. A double-click on the line does the same.
++ Press **CYCLE START**. Z lifts to the safe height before the tool drives to the start point.
+
+**Go to line** only shows the line. The job starts there only after **Set Next Line**.
+
+## Stop a job
+
+- **FEED HOLD** pauses: **CYCLE START** goes on from the same point.
+- **STOP / REWIND** ends the job and stays at the line where it stopped. The next **CYCLE START** would begin there.
+- Press **STOP / REWIND** a second time to go back to line 1.
+
+warning: Check before you start in the middle: is the right tool in the spindle, and is the work zero still correct?
+
+see: program/run, program/check, program/mdi

@@ -10,6 +10,7 @@
 #include "core/motion/gcode_emitter.h"
 #include "core/transport/byte_stream.h"
 #include "core/board/grbl/fake_grbl.h"
+#include "ui_common/steps_calibration.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -46,6 +47,7 @@ bool waitFor(const std::function<bool()>& pred, int timeout_ms) {
 }
 
 // A machine core connected to a FakeGrbl of the given flavour
+void ms(int n) { std::this_thread::sleep_for(std::chrono::milliseconds(n)); }
 struct Rig {
     std::shared_ptr<FakeGrbl> g;
     std::unique_ptr<core::MachineController> c;
@@ -65,6 +67,8 @@ struct Rig {
         p.set("transport", "fake");
         p.set("address", "fake0");
         p.setInt("connect_wait_ms", 200);
+        // The end stop check was made on this machine (testEndStopCheck tests the check itself)
+        p.set("switches_checked", f == FakeGrbl::Flavour::FluidNC ? "XYZA;5:x=gpio.5:low:pu" : "XYZA;5:0");
         c->applyConfig(cfg);
         c->connect();
     }
@@ -162,6 +166,11 @@ void testMessages() {
     CHECK(yaml.size() == 4);
     CHECK(yaml.size() >= 3 && yaml[1].id == "/axes/x/steps_per_mm" && yaml[1].value == "80.000");
     CHECK(yaml.size() >= 3 && yaml[2].id == "/axes/x/homing/cycle");
+    // FluidNC 4.1.1, as a real board sends it
+    yaml = parseFluidNcConfig({"meta: ", "axes: ", "  shared_stepper_disable_pin: 'gpio.8:low'", "  X: ", "    steps_per_mm: 250.000000",
+                               "    motor0: ", "      limit_pos_pin: 'gpio.5:low:pu'", "PWM: ", "  speed_map: 0=0.00% 1000=100.00%"});
+    CHECK(yaml.size() == 4 && yaml[1].id == "/axes/x/steps_per_mm" && yaml[2].id == "/axes/x/motor0/limit_pos_pin" &&
+          yaml[2].value == "gpio.5:low:pu" && yaml[3].id == "/PWM/speed_map");
     std::printf("  -> done\n");
 }
 
@@ -329,10 +338,84 @@ void testHomingAndProbing() {
 
     CHECK(r.c->executeMdiCommand("G0 Z0"));
     CHECK(r.idle());
+    // Plasma floating head: the switch trips 2.5 mm after the tip has touched the sheet
+    const double work_z0 = r.t().work_offset_mm[2];
+    auto cfg = r.c->getConfig();
+    cfg.probe.floating_head_travel_mm = 2.5;
+    r.c->applyConfig(cfg);
+    CHECK(r.idle());
+    r.c->probeAxis(core::Axis::Z, -10.0, 300.0);
+    CHECK(waitFor([&] { return r.t().state == core::ControllerState::Probing; }, 1000));
+    CHECK(waitFor([&] { return near(r.t().work_pos_mm[2], 3.8, 0.02); }, 5000));
+    CHECK(r.idle());
+    CHECK(near(r.g->position()[2], -3.0 + 2.5 + 3.8, 0.02));
+    r.c->setWorkPosition(core::Axis::Z, r.t().machine_pos_mm[2] - work_z0);
+    CHECK(r.c->executeMdiCommand("G0 Z0"));
+    CHECK(r.idle());
     r.g->probe_contact_z = NAN;
     r.c->probeRaw(core::Axis::Z, -2.0, 300.0);
     CHECK(r.idle());
     CHECK(!r.t().last_probe_hit);
+    std::printf("  -> done\n");
+}
+
+// Homing is locked until the limit switch of every axis was pressed once and seen to work
+void testEndStopCheck() {
+    std::printf("[Test 5b] End stop check unlocks homing...\n");
+    using core::SwitchCheckPhase;
+    for (const bool hard_limits : {false, true}) {
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [&](FakeGrbl& g) { g.hard_limits = hard_limits; });
+        CHECK(r.ready());
+        CHECK(waitFor([&] { return !r.t().homing_locked; }, 3000));
+        // Another limit polarity than the one it was checked with: locked
+        r.g->setSetting(5, "1");
+        r.c->requestFirmwareSettings();
+        CHECK(waitFor([&] { return r.t().homing_locked; }, 3000));
+        r.g->setSetting(5, "0");
+        r.c->requestFirmwareSettings();
+        CHECK(waitFor([&] { return !r.t().homing_locked && !r.t().board_busy; }, 3000));
+
+        CHECK(r.c->startSwitchCheck(true));
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 1000));
+        CHECK(waitFor([&] { return r.c->getSwitchCheck().phase == SwitchCheckPhase::WaitPressed; }, 3000));
+        CHECK(r.c->getSwitchCheck().items.size() == 3);
+        CHECK(!r.c->getSwitchCheck().homing_blocked.empty());
+        r.g->pressLimits("Y"); // The wrong one
+        CHECK(waitFor([&] { return r.c->getSwitchCheck().notice.find("Y input reacted, not X") != std::string::npos; }, 4000));
+        r.g->pressLimits("");
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(waitFor([&] { const auto s = r.c->getSwitchCheck(); return s.current == i && s.phase == SwitchCheckPhase::WaitPressed; }, 4000));
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            r.g->pressLimits(std::string(1, "XYZ"[i]));
+            CHECK(waitFor([&] { return r.c->getSwitchCheck().phase == SwitchCheckPhase::WaitFreed; }, 4000));
+            CHECK(!r.c->getSwitchCheck().items[i].checked);
+            r.g->pressLimits("");
+            CHECK(waitFor([&] { return r.c->getSwitchCheck().items[i].checked; }, 4000));
+        }
+        CHECK(waitFor([&] { return !r.t().homing_locked; }, 1000));
+        CHECK(!r.c->getSwitchCheck().active && r.c->getSwitchCheck().homing_blocked.empty());
+        if (hard_limits) continue;
+        r.c->resetFromEStop();
+        CHECK(r.idle());
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Homing; }, 1000));
+        CHECK(r.idle(8000));
+    }
+    // Not checked: refused from the button and from the board console, nothing is sent
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId);
+    CHECK(r.ready());
+    auto cfg = r.c->getConfig();
+    cfg.board_profiles[board::kGrblHalBoardId].set("switches_checked", "XY;5:0"); // Z is missing
+    r.c->applyConfig(cfg);
+    r.c->homeAllAxes();
+    CHECK(r.t().state == core::ControllerState::Idle);
+    CHECK(r.t().active_fault_message.find("Homing is locked") != std::string::npos);
+    CHECK(r.t().active_fault_message.find("Open: Z") != std::string::npos);
+    CHECK(!r.c->sendBoardConsoleLine("$h"));
+    CHECK(!r.c->sendBoardConsoleLine(" $HX"));
+    CHECK(r.c->sendBoardConsoleLine("$G"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(!r.g->sawLineContaining("$H"));
     std::printf("  -> done\n");
 }
 
@@ -644,6 +727,92 @@ void testBoardThc() {
     std::printf("  -> done (arc voltage %.1f V, line %zu during the cut)\n", t.thc_arc_voltage, t.active_gcode_line_index + 1);
 }
 
+// "Touch off before each pierce" on a firmware board: the job ends at every torch start, the board probes (G38.3) and
+// the job goes on from there with the new work zero
+void testTouchOffBeforePierce() {
+    std::printf("[Test 6d] Plasma: touch-off before each pierce...\n");
+    const char* program = "G21 G90\nG0 Z10\nG0 X5 Y5\nG0 Z4\nM3 S1\nG4 P0.2\nG1 X15 F1200\nM5\nG0 Z10\n"
+                       "G0 X45\nG0 Z4\nM3\nG4 P0.2\nG1 X55 F1200\nM5\nG0 Z10\nM30\n";
+    constexpr double kTravel = 2.5, kSheet = -12.0;
+    auto setup = [&](Rig& r, bool on) {
+        auto cfg = r.c->getConfig();
+        cfg.is_mill = false;
+        cfg.operation_mode = core::OperationMode::Plasma;
+        cfg.thc.enabled = false;
+        cfg.probe.floating_head_travel_mm = kTravel;
+        cfg.probe.touch_off_before_pierce = on;
+        cfg.probe.fast_feed_mm_min = 600.0;
+        r.c->applyConfig(cfg);
+        r.g->probe_contact_z = kSheet - kTravel;
+        r.c->setWorkPosition(core::Axis::Z, r.t().machine_pos_mm[2] - (kSheet + 1.5)); // 1.5 mm wrong
+        CHECK(r.c->loadGCodeString(program));
+    };
+    auto touchingOff = [](Rig& r) { return waitFor([&] { return r.t().pierce_touch_off_active; }, 8000); };
+    auto paused = [](Rig& r) {
+        return waitFor([&] { return r.t().state == core::ControllerState::PausedHold && !r.t().board_busy; }, 8000);
+    };
+    for (const auto f : {FakeGrbl::Flavour::Grbl11, FakeGrbl::Flavour::GrblHal}) {
+        Rig r(f, f == FakeGrbl::Flavour::Grbl11 ? board::kGrblBoardId : board::kGrblHalBoardId);
+        CHECK(r.ready());
+        setup(r, true);
+        r.c->startJob();
+        CHECK(touchingOff(r));
+        CHECK(r.idle(20000));
+        auto at = r.g->spindleOnAt();
+        CHECK(at.size() == 2);
+        for (size_t i = 0; i < at.size(); ++i) {
+            std::printf("  torch on at X%.2f, %.3f mm above the sheet\n", at[i][0], at[i][2] - kSheet);
+            CHECK(near(at[i][0], i ? 45.0 : 5.0, 0.02));
+            CHECK(near(at[i][2] - kSheet, 4.0, 0.02));
+        }
+        // No contact at the first hole: no torch, the job waits; then hold and stop while it searches
+        r.g->probe_contact_z = NAN;
+        r.c->setNextGCodeLine(0);
+        r.c->startJob();
+        CHECK(paused(r));
+        CHECK(r.t().active_fault_message.find("no contact") != std::string::npos);
+        CHECK(r.g->spindleOnAt().size() == 2);
+        r.c->startJob(); // Tries again
+        CHECK(touchingOff(r));
+        r.c->pauseJob();
+        CHECK(paused(r));
+        CHECK(!r.t().pierce_touch_off_active);
+        r.g->probe_contact_z = kSheet - kTravel;
+        r.c->startJob();
+        CHECK(touchingOff(r));
+        CHECK(waitFor([&] { return r.g->spindleOnAt().size() == 3; }, 8000));
+        at = r.g->spindleOnAt();
+        CHECK(near(at[2][0], 5.0, 0.02) && near(at[2][2] - kSheet, 4.0, 0.02));
+        CHECK(touchingOff(r)); // Hole 2
+        r.c->stopJob();
+        CHECK(r.idle());
+        CHECK(r.g->spindleOnAt().size() == 3);
+        // Run From Line in the middle of hole 2
+        r.c->setNextGCodeLine(13);
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->spindleOnAt().size() == 4; }, 10000));
+        CHECK(r.idle(10000));
+        at = r.g->spindleOnAt();
+        CHECK(at.size() == 4);
+        CHECK(near(at.back()[0], 45.0, 0.02) && near(at.back()[2] - kSheet, 4.0, 0.02));
+        CHECK(!r.g->spindle_on);
+    }
+    {   // The setting off: no probing; a start in the middle still lights the torch only at the pierce point
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        CHECK(r.ready());
+        setup(r, false);
+        r.c->setNextGCodeLine(13);
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+        CHECK(r.idle(10000));
+        CHECK(!r.g->sawLineContaining("G38"));
+        const auto at = r.g->spindleOnAt();
+        CHECK(at.size() == 1);
+        CHECK(!at.empty() && near(at[0][0], 45.0, 0.02) && near(at[0][2], kSheet + 1.5 + 4.0, 0.02));
+    }
+    std::printf("  -> done\n");
+}
+
 bool hasIssue(const core::ProgramCheckResult& r, core::ProgramIssueKind kind, const char* text) {
     for (const auto& i : r.issues) {
         if (i.kind == kind && i.text.find(text) != std::string::npos) return true;
@@ -652,6 +821,47 @@ bool hasIssue(const core::ProgramCheckResult& r, core::ProgramIssueKind kind, co
 }
 void printIssues(const core::ProgramCheckResult& r) {
     for (const auto& i : r.issues) std::printf("    issue (%d) line %zu: %s\n", static_cast<int>(i.kind), i.line + 1, i.text.c_str());
+}
+
+// Keyboard jog with Shift: the speed changes during the jog, up to the board's own maximum rates ($110-$112)
+void testJogSpeedChange() {
+    std::printf("[Test 4b] Continuous jog: speed raised to the maximum and lowered again...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; });
+    CHECK(r.ready());
+    CHECK(waitFor([&] { return r.c->getFirmwareSettings().items.size() > 10; }, 3000));
+    double max_rate = 0.0;
+    for (const auto& it : r.c->getFirmwareSettings().items) if (it.id == "110") max_rate = std::atof(it.value.c_str());
+    CHECK(max_rate > 100.0);
+    // Speed over the last part of the hold, from the emulator's position (it reports no feed for jogs)
+    auto hold = [&](double ratio, int ms) {
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        const auto t_end = t0 + std::chrono::milliseconds(ms);
+        auto t1 = t0;
+        double x1 = 0.0;
+        while (clock::now() < t_end) {
+            r.c->jogStartContinuous(core::Axis::X, true, ratio);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (t1 == t0 && clock::now() > t_end - std::chrono::milliseconds(500)) {
+                x1 = r.g->position()[0];
+                t1 = clock::now();
+            }
+        }
+        return (r.g->position()[0] - x1) / std::chrono::duration<double>(clock::now() - t1).count() * 60.0;
+    };
+    const double slow = hold(0.3, 1000), rapid = hold(1.0, 1200), slow_again = hold(0.3, 1200);
+    CHECK(near(slow, max_rate * 0.3, max_rate * 0.08));
+    CHECK(near(rapid, max_rate, max_rate * 0.08));
+    CHECK(near(slow_again, max_rate * 0.3, max_rate * 0.08));
+    hold(1.0, 800);
+    const double x_release = r.g->position()[0];
+    r.c->jogStopAxis(core::Axis::X); // Released at full speed: stops with the board's deceleration, no overrun
+    CHECK(r.idle(4000));
+    const double x1 = r.g->position()[0];
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(near(r.g->position()[0], x1, 0.001));
+    std::printf("  -> done (max %.0f mm/min: %.0f, %.0f, %.0f, stopped %.2f mm after the release)\n", max_rate, slow, rapid,
+                slow_again, x1 - x_release);
 }
 
 void testFourthAxis() {
@@ -666,6 +876,13 @@ void testFourthAxis() {
         auto p = r.g->position();
         CHECK(near(p[0], 10) && near(p[3], 90));
         CHECK(near(r.t().machine_pos_mm[3], 90));
+        // The RNR board's Dual-Motor Gantry setting does not touch the real A axis of this board
+        auto cfg = r.c->getConfig();
+        cfg.gantry_slave = core::GantrySlave::AFollowsX;
+        r.c->applyConfig(cfg);
+        r.c->zeroWorkAxis(core::Axis::X);
+        CHECK(near(r.t().work_pos_mm[0], 0) && near(r.t().work_pos_mm[3], 90) && near(r.t().machine_pos_mm[3], 90));
+        r.c->setWorkspaceOffset(0, {0.0, 0.0, 0.0, 0.0});
         r.c->jogStep(core::Axis::A, -15.0, 600.0);
         CHECK(waitFor([&] { return near(r.g->position()[3], 75.0); }, 4000));
         CHECK(r.idle());
@@ -791,6 +1008,13 @@ void testBoardChecks() {
     check = r.c->getProgramCheck();
     CHECK(check && !hasIssue(*check, core::ProgramIssueKind::Warning, "travel") &&
           !hasIssue(*check, core::ProgramIssueKind::Warning, "maximum rates"));
+    {
+        Rig f(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId); // Its rates are known as well ($110-$112)
+        CHECK(f.ready());
+        CHECK(f.c->loadGCodeString("G1 X-10 F9000\nG0 X0\n"));
+        check = f.c->getProgramCheck();
+        CHECK(check && hasIssue(*check, core::ProgramIssueKind::Warning, "board's maximum rates"));
+    }
     std::printf("  -> done\n");
 }
 
@@ -844,6 +1068,24 @@ void testHoldStopEstop() {
     CHECK(near(r.g->position()[0], stop_x, 0.001));
     CHECK(near(r.t().machine_pos_mm[0], stop_x, 0.01));
 
+    // Stop right after Resume: the last status report is still the one from the hold
+    r.c->startJob();
+    CHECK(waitFor([&] { return std::abs(r.g->position()[0] - stop_x) > 2.0; }, 5000));
+    for (int i = 0; i < 8; ++i) {
+        r.c->pauseJob();
+        CHECK(waitFor([&] { return r.g->currentState() == "Hold:0"; }, 2000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->currentState() == "Run"; }, 2000));
+        r.c->stopJob();
+        CHECK(r.idle(6000));
+        CHECK(r.g->currentState() == "Idle");
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->currentState() == "Run"; }, 5000));
+    }
+    r.c->stopJob();
+    CHECK(r.idle(6000));
+
     // E-stop while moving: the board resets with ALARM:3, the app goes to E-stop; Reset unlocks
     r.c->startJob();
     CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
@@ -878,6 +1120,7 @@ void testErrorsAndRestart() {
         CHECK(r.t().active_fault_message.find("Hard limit") != std::string::npos);
         CHECK(r.c->resetFromEStop());
         CHECK(r.idle(3000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(700)); // The recovery was a reset of our own
         r.g->restart();
         // The fault message is replaced once the board is identified again ("Connected to ..."): a busy machine
         // polls too rarely to see it, so look for the restart in the board log, which keeps it
@@ -927,7 +1170,24 @@ void testSettingsAndConsole() {
             }
             return false;
         }, 3000));
-        CHECK(waitFor([&] { return !r.t().board_busy; }, 3000));
+        // The reason stays when all settings were read again after the write
+        ms(500);
+        CHECK(waitFor([&] { return !r.t().board_busy && !r.c->getFirmwareSettings().loading; }, 3000));
+        CHECK(r.c->getFirmwareSettings().status.find("$10 was not accepted") != std::string::npos);
+        bool kept = false;
+        for (const auto& it : r.c->getFirmwareSettings().items) kept = kept || (it.id == "10" && !it.error.empty());
+        CHECK(kept);
+        // GRBL 1.1's parser keeps the old position after new Steps/mm: the next jog must still go as far as it says
+        r.c->jogStep(core::Axis::X, 20.0, 3000.0);
+        CHECK(waitFor([&] { return near(r.g->position()[0], 20.0); }, 4000) && r.idle(3000));
+        CHECK(r.c->sendBoardConsoleLine("$100=100"));
+        CHECK(waitFor([&] { return near(r.g->position()[0], 16.0); }, 2000));
+        ms(300);
+        CHECK(r.idle(3000));
+        CHECK(near(r.t().machine_pos_mm[0], 16.0));
+        r.c->jogStep(core::Axis::X, 1.0, 600.0);
+        CHECK(waitFor([&] { return near(r.g->position()[0], 17.0); }, 3000) && r.idle(3000));
+        CHECK(near(r.g->position()[0], 17.0));
         CHECK(r.c->sendBoardConsoleLine("$G"));
         CHECK(waitFor([&] {
             for (const auto& e : r.c->getBoardLog(0)) {
@@ -939,15 +1199,63 @@ void testSettingsAndConsole() {
     {
         Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId);
         CHECK(r.ready());
-        r.c->requestFirmwareSettings();
-        CHECK(waitFor([&] {
+        auto steps = [&] {
             const auto st = r.c->getFirmwareSettings();
-            if (!st.yaml) return false;
-            for (const auto& it : st.items) {
-                if (it.id == "/axes/x/steps_per_mm") return true;
-            }
-            return false;
-        }, 3000));
+            for (const auto& it : st.items) if (st.yaml && it.id == "/axes/x/steps_per_mm") return it.value;
+            return std::string();
+        };
+        CHECK(!steps().empty()); // Read while connecting: the $ settings of FluidNC cannot be written
+        CHECK(r.c->writeFirmwareSettings({{"/axes/x/steps_per_mm", "80.000"}}));
+        CHECK(waitFor([&] { return steps() == "80.000" && !r.c->getFirmwareSettings().loading; }, 3000));
+        // The End Stop Check belongs to the polarity of the limit pins
+        CHECK(r.c->getSwitchCheck().homing_blocked.empty());
+        r.g->limit_pin_x = "'gpio.5:high:pu'";
+        r.c->requestFirmwareSettings();
+        CHECK(waitFor([&] { return !r.c->getSwitchCheck().homing_blocked.empty(); }, 3000));
+    }
+    std::printf("  -> done\n");
+}
+
+void testStepsCalibration() {
+    std::printf("[Test 9b] Steps/mm calibration writes the board's own setting...\n");
+    using Cal = ui::StepsCalibration;
+    struct Case { FakeGrbl::Flavour f; const char* id; size_t axis; int axes; double old_steps; };
+    const Case cases[] = {
+        {FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, 1, 3, 250.0},
+        {FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, 3, 4, 40.0},
+        {FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, 0, 3, 250.0},
+    };
+    for (const auto& k : cases) {
+        Rig r(k.f, k.id, [&](FakeGrbl& g) { if (k.axes == 4) g.useAxes(4); });
+        CHECK(r.ready());
+        auto steps = [&] { return ui::readStepsPerMm(*r.c, true, k.axis).value; };
+        if (!waitFor([&] { return steps() > 0.0; }, 3000)) r.c->requestFirmwareSettings();
+        CHECK(waitFor([&] { return near(steps(), k.old_steps) && Cal::canMove(r.t()); }, 3000));
+        Cal cal;
+        cal.begin(r.t());
+        cal.axis = k.axis;
+        cal.distance_mm = 50.0;
+        cal.feed_mm_min = 3000.0;
+        cal.next();
+        auto run = [&](Cal::Move m) {
+            return cal.startMove(*r.c, m) &&
+                   waitFor([&] { cal.update(r.t()); return cal.moving() == Cal::Move::None; }, 8000);
+        };
+        CHECK(run(Cal::Move::TakeUp) && cal.step() == Cal::Step::Test);
+        CHECK(run(Cal::Move::Test) && cal.step() == Cal::Step::Measure);
+        CHECK(near(r.g->position()[k.axis], 52.0));
+        cal.measured_mm = 49.0;
+        CHECK(near(cal.newSteps(), k.old_steps * 50.0 / 49.0, 0.02));
+        CHECK(cal.save(*r.c) && cal.step() == Cal::Step::Done);
+        CHECK(waitFor([&] { return near(steps(), cal.savedSteps(), 0.0006) && Cal::canMove(r.t()); }, 4000));
+        // GRBL 1.1 now reports another position: that is not a move, so the way back is still known
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        cal.update(r.t());
+        CHECK(near(cal.backMm(), -52.0 * 49.0 / 50.0, 0.02));
+        const double at = r.g->position()[k.axis];
+        CHECK(run(Cal::Move::Back) && near(r.g->position()[k.axis], at - 52.0 * 49.0 / 50.0, 0.02));
+        CHECK(cal.undo(*r.c));
+        CHECK(waitFor([&] { return near(steps(), k.old_steps, 0.0006); }, 4000));
     }
     std::printf("  -> done\n");
 }
@@ -994,37 +1302,1070 @@ void testSettingsFile() {
     std::printf("  -> done\n");
 }
 
+// ============================================================================
+// What real boards do that the first emulator did not (review of 2026-12-21)
+// ============================================================================
+struct Board { FakeGrbl::Flavour f; const char* id; const char* name; };
+const Board kBoards[] = {
+    {FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1"},
+    {FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL"},
+    {FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC"},
+};
+
+bool logHas(Rig& r, const char* text) {
+    for (const auto& e : r.c->getBoardLog(0)) if (e.text.find(text) != std::string::npos) return true;
+    return false;
+}
+// The machine is enabled and a jog really moves it
+bool jogWorks(Rig& r) {
+    if (!r.idle(4000)) return false;
+    const double x = r.g->position()[0];
+    r.c->jogStep(core::Axis::X, -2.0, 1200.0);
+    return waitFor([&] { return near(r.g->position()[0], x - 2.0); }, 4000) && r.idle(4000);
+}
+// Holds the jog key for a time
+void holdJog(Rig& r, double ratio, int for_ms) {
+    for (int i = 0; i < for_ms / 25; ++i) {
+        r.c->jogStartContinuous(core::Axis::X, true, ratio);
+        ms(25);
+    }
+}
+
+void testLimitAlarmRecovery() {
+    std::printf("[Test 16] Limit alarms: the board needs a soft reset, RESET E-STOP makes it...\n");
+    for (const auto& b : kBoards) {
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.hard_limits = true; g.time_scale = 2.0; });
+        CHECK(r.ready());
+        r.c->jogStep(core::Axis::X, 100.0, 1200.0);
+        CHECK(waitFor([&] { return r.g->position()[0] > 3.0; }, 3000));
+        r.g->pressLimits("X");
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        ms(3000); // Longer than the time after which a silent board counts as lost
+        CHECK(r.t().usb_connected);
+        CHECK(r.t().state == core::ControllerState::EStop);
+        CHECK(r.t().active_fault_message.find("Hard limit") != std::string::npos);
+        CHECK(r.t().firmware_state == "Alarm");
+        // Nothing else is sent to a board that will not answer
+        CHECK(!r.c->sendBoardConsoleLine("$I") || b.f == FakeGrbl::Flavour::GrblHal);
+        r.g->pressLimits("");
+        const int resets = r.g->resets;
+        CHECK(r.c->resetFromEStop());
+        CHECK(jogWorks(r));
+        CHECK(r.g->resets == resets + 1);
+        std::printf("  -> %s: recovered\n", b.name);
+    }
+    for (const auto& b : kBoards) {
+        // Still pressed: the board unlocks and moves both ways without another alarm (seen on a real grblHAL board)
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(21, "1"); g.time_scale = 2.0; });
+        CHECK(r.ready());
+        const auto warned = [&] { return r.t().active_fault_message.find("still pressed (X)") != std::string::npos; };
+        CHECK(!warned());
+        r.g->pressLimits("X");
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        ms(300);
+        CHECK(r.c->resetFromEStop());
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && warned(); }, 3000));
+        ms(500);
+        CHECK(warned());
+        r.g->pressLimits("");
+        CHECK(waitFor([&] { return !warned(); }, 2000));
+        CHECK(jogWorks(r));
+    }
+    {
+        // Unlock clears the board's alarm, but only RESET E-STOP enables the machine; E-stop during the reset wins
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        CHECK(r.ready());
+        r.g->raiseAlarm(1);
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        CHECK(r.c->unlockBoard());
+        CHECK(waitFor([&] { return r.g->currentState() == "Idle"; }, 3000));
+        ms(300);
+        CHECK(r.t().state == core::ControllerState::EStop);
+        r.g->raiseAlarm(1);
+        ms(200);
+        CHECK(r.c->resetFromEStop());
+        r.c->triggerEStop();
+        ms(1500);
+        CHECK(r.t().state == core::ControllerState::EStop);
+        CHECK(r.c->resetFromEStop());
+        CHECK(jogWorks(r));
+    }
+    {
+        // The board's own soft limits: a jog is refused (error 15), a move raises ALARM:2
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.setSetting(20, "1"); });
+        CHECK(r.ready());
+        r.c->jogStep(core::Axis::X, 5.0, 1200.0);
+        CHECK(waitFor([&] { return r.t().active_fault_message.find("soft limit") != std::string::npos; }, 2000));
+        CHECK(r.idle());
+        r.c->executeMdiCommand("G0 X-400");
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        CHECK(r.t().active_fault_message.find("machine travel") != std::string::npos);
+        CHECK(r.c->resetFromEStop());
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+void testEstopInput() {
+    std::printf("[Test 16b] grblHAL's E-stop and motor fault inputs, pressed while running and while connecting...\n");
+    {
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId);
+        CHECK(r.ready());
+        r.g->pressEstop(true);
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop && r.t().estop_input_active; }, 2000));
+        CHECK(!r.c->resetFromEStop()); // Still pressed
+        CHECK(r.t().active_fault_message.find("still active") != std::string::npos);
+        r.g->pressEstop(false);
+        CHECK(waitFor([&] { return !r.t().estop_input_active; }, 2000));
+        CHECK(r.c->resetFromEStop());
+        CHECK(jogWorks(r));
+        r.g->setMotorFault(true);
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        ms(400);
+        CHECK(!r.c->resetFromEStop());
+        CHECK(r.t().active_fault_message.find("motor fault") != std::string::npos);
+        r.g->setMotorFault(false);
+        ms(400);
+        CHECK(r.c->resetFromEStop());
+        CHECK(jogWorks(r));
+    }
+    {
+        // Switched on with the E-stop pressed: identified once it is released
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.pressEstop(true); });
+        CHECK(waitFor([&] { return r.t().board_status_text.find("E-stop input") != std::string::npos; }, 5000));
+        ms(3000);
+        CHECK(r.t().board_connecting && r.t().firmware_version.empty());
+        r.g->pressEstop(false);
+        CHECK(waitFor([&] { return !r.t().firmware_version.empty(); }, 8000));
+        CHECK(r.c->getFirmwareSettings().items.size() > 10);
+        CHECK(r.ready());
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+void testStopWhileHoming() {
+    std::printf("[Test 17] Stop and E-stop while homing...\n");
+    for (const auto& b : kBoards) {
+        for (const bool estop : {false, true}) {
+            Rig r(b.f, b.id, [](FakeGrbl& g) { g.time_scale = 1.0; g.homing_seconds = 30.0; });
+            CHECK(r.ready());
+            r.c->homeAllAxes();
+            CHECK(waitFor([&] { return r.g->currentState() == "Home"; }, 1000));
+            ms(3200); // GRBL 1.1 is silent for longer than a lost board may be
+            CHECK(r.t().state == core::ControllerState::Homing);
+            const int resets = r.g->resets;
+            if (estop) r.c->triggerEStop(); else r.c->stopJob();
+            CHECK(waitFor([&] { return r.g->resets == resets + 1 && r.g->currentState() == "Alarm"; }, 500));
+            CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 1000));
+            ms(300);
+            const auto t = r.t();
+            CHECK(t.usb_connected && !t.axis_homed[0] && !t.axis_homed[2]);
+            if (!estop) CHECK(t.active_fault_message.find("Homing was stopped") != std::string::npos);
+            CHECK(!logHas(r, "The board restarted"));
+            CHECK(r.c->resetFromEStop());
+            CHECK(jogWorks(r));
+        }
+        std::printf("  -> %s: stopped at once\n", b.name);
+    }
+    {
+        // $H typed in the console
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; g.homing_seconds = 30.0; });
+        CHECK(r.ready());
+        CHECK(r.c->sendBoardConsoleLine("$H"));
+        CHECK(waitFor([&] { return r.g->currentState() == "Home"; }, 1000));
+        ms(300);
+        r.c->stopJob();
+        CHECK(waitFor([&] { return r.g->currentState() == "Alarm"; }, 500));
+    }
+    std::printf("  -> done\n");
+}
+
+void testHomingResults() {
+    std::printf("[Test 17b] Failed homing keeps its reason, one homed axis on grblHAL...\n");
+    for (const auto& b : kBoards) {
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.homing_fail_code = 9; });
+        CHECK(r.ready());
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 3000));
+        ms(700);
+        const auto t = r.t();
+        CHECK(t.active_fault_message.find("did not find the switch") != std::string::npos);
+        CHECK(!t.axis_homed[0] && !logHas(r, "The board restarted"));
+        r.g->homing_fail_code = 0;
+        CHECK(r.c->resetFromEStop());
+        CHECK(r.idle());
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().axis_homed[0] && r.t().axis_homed[2]; }, 4000));
+    }
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId);
+    CHECK(r.ready());
+    r.c->homeAxis(core::Axis::X);
+    CHECK(waitFor([&] { return r.t().axis_homed[0]; }, 3000));
+    CHECK(r.idle());
+    ms(500); // Later reports say H:0,1
+    CHECK(r.t().axis_homed[0] && !r.t().axis_homed[1] && !r.t().axis_homed[2]);
+    std::printf("  -> done\n");
+}
+
+// Farthest X and the arc lines sent by a program
+struct ArcRun { double max_x = 0.0; int arcs = 0; };
+ArcRun runArcs(const char* program) {
+    ArcRun a;
+    Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 10.0; });
+    CHECK(r.ready());
+    CHECK(r.c->loadGCodeString(program));
+    r.c->startJob();
+    CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+    CHECK(waitFor([&] {
+        a.max_x = std::max(a.max_x, r.g->position()[0]);
+        return r.t().state == core::ControllerState::Idle;
+    }, 15000));
+    CHECK(near(r.g->position()[0], 9.0) && !r.t().board_busy);
+    for (const auto& l : r.g->receivedLines()) {
+        if (l.find("G2X") != std::string::npos || l.find("G3X") != std::string::npos) ++a.arcs;
+    }
+    return a;
+}
+
+void testTinyArcs() {
+    std::printf("[Test 18] Arcs whose end rounds to their start...\n");
+    // 0.0004 mm long: as G2 X10 Y0 it would be a full circle to X20
+    for (const char* arc : {"G2 X10 Y0.0004 I5 J0 F1200", "G3 X10 Y-0.0004 I5 J0 F1200"}) {
+        const auto a = runArcs((std::string("G21 G90\nG0 X10 Y0\n") + arc + "\nG1 X9\n").c_str());
+        CHECK(a.max_x < 10.01 && a.arcs == 0);
+        if (a.max_x >= 10.01) std::printf("    %s: went to X%.2f\n", arc, a.max_x);
+    }
+    // Real full circles stay full circles, also where rounding moves the end past the start
+    CHECK(near(runArcs("G21 G90\nG0 X10 Y0\nG2 X10 Y0 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.5));
+    CHECK(near(runArcs("G21 G90\nG0 X10 Y0.0004\nG2 X10 Y0.0006 I5 J0 F1200\nG1 X9\n").max_x, 10.0, 0.05) ||
+          near(runArcs("G21 G90\nG0 X10 Y0.0004\nG2 X10 Y0.0003 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.5));
+    const auto half = runArcs("G21 G90\nG0 X10 Y0\nG2 X20 Y0 I5 J0 F1200\nG1 X9\n");
+    CHECK(near(half.max_x, 20.0, 2.5) && half.arcs == 1); // A short stay at X20: seen only roughly
+    std::printf("  -> done\n");
+}
+
+void useLaser(Rig& r) {
+    auto cfg = r.c->getConfig();
+    cfg.is_mill = false;
+    cfg.operation_mode = core::OperationMode::Laser;
+    cfg.laser.chiller_flow_pin = cfg.laser.door_interlock_pin = cfg.laser.laser_fault_pin = 0;
+    cfg.thc.enabled = false;
+    r.c->applyConfig(cfg);
+}
+
+void testLaserPowerChanges() {
+    std::printf("[Test 19] Laser: power changes do not stop the motion...\n");
+    for (const auto& b : kBoards) {
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(32, "1"); });
+        useLaser(r);
+        CHECK(r.ready());
+        // Power per move, a change on a rapid (X6), an arc, and the beam switched off and on
+        CHECK(r.c->loadGCodeString("G21 G90\nM4 S100\nG1 X2 F3000\nG1 X4 S200\nG0 X6 S300\nG1 X8\nG2 X12 Y0 I2 J0 S400\n"
+                                   "G1 X14 S0\nM5\nG0 X20\nM4 S500\nG1 X22\nM5\n"));
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+        CHECK(r.idle(15000));
+        CHECK(r.g->sync_stops == 0);
+        std::vector<FakeGrbl::Cut> cuts; // The emulator splits arcs: moves with the same power joined
+        for (const auto& c : r.g->finishedCuts()) {
+            if (!cuts.empty() && near(cuts.back().s, c.s)) cuts.back() = c; else cuts.push_back(c);
+        }
+        const double to[] = {2, 4, 8, 12, 14, 22}, power[] = {100, 200, 300, 400, 0, 500};
+        CHECK(cuts.size() == 6);
+        bool same = cuts.size() == 6;
+        for (size_t i = 0; same && i < 6; ++i) same = near(cuts[i].to[0], to[i]) && near(cuts[i].s, power[i]);
+        CHECK(same);
+        if (!same) {
+            for (const auto& c : cuts) std::printf("    cut to X%.2f with S%.0f\n", c.to[0], c.s);
+            for (const auto& l : r.g->receivedLines()) std::printf("    sent: %s\n", l.c_str());
+        }
+    }
+    std::printf("  -> done\n");
+}
+
+void testLaserAirPreflow() {
+    std::printf("[Test 19b] Laser: the air comes on before the beam...\n");
+    for (const bool auto_air : {true, false}) {
+        for (const auto& b : kBoards) {
+            Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(32, "1"); });
+            useLaser(r);
+            auto cfg = r.c->getConfig();
+            cfg.laser.auto_air_assist = auto_air;
+            cfg.laser.air_preflow_s = 0.25f;
+            cfg.laser.air_postflow_s = 0.0f; // The air goes off with the beam: every cut starts without it
+            r.c->applyConfig(cfg);
+            CHECK(r.ready());
+            CHECK(r.c->loadGCodeString("G21 G90\nM4 S100\nG1 X2 F3000\nG1 X4 S200\nM5\nG0 X20\nM4 S500\nG1 X22\nM5\nM30\n"));
+            const size_t from = r.g->receivedLines().size();
+            r.c->startJob();
+            CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+            CHECK(r.idle(15000));
+            CHECK(near(r.g->position()[0], 22.0));
+            // Every time the beam goes on: M8, the wait, then M4. Nothing is added without auto air assist
+            const auto lines = r.g->receivedLines();
+            int beams = 0, waited = 0, dwells = 0;
+            for (size_t i = from; i < lines.size(); ++i) {
+                if (lines[i].rfind("G4P0.25", 0) == 0) ++dwells;
+                if (lines[i].rfind("M4", 0) != 0) continue;
+                ++beams;
+                if (i >= from + 2 && lines[i - 1].rfind("G4P0.25", 0) == 0 && lines[i - 2] == "M8") ++waited;
+            }
+            const bool ok = beams == 2 && waited == (auto_air ? 2 : 0) && dwells == waited;
+            CHECK(ok);
+            if (!ok) for (size_t i = from; i < lines.size(); ++i) std::printf("    sent: %s\n", lines[i].c_str());
+        }
+    }
+    std::printf("  -> done\n");
+}
+
+// Starting at a line, and going on after M0 without M5: a laser needs no spin-up, the beam must not stand still for it
+void testLaserStartInTheMiddle() {
+    std::printf("[Test 19e] Laser: a start in the middle does not hold the beam on one spot...\n");
+    for (const bool dynamic : {false, true}) {
+        for (const auto& b : kBoards) {
+            for (const int start : {4, 9, 0}) {
+                Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(32, "1"); });
+                useLaser(r);
+                auto cfg = r.c->getConfig();
+                cfg.laser.dynamic_power_m4 = dynamic;
+                cfg.laser.auto_air_assist = false;
+                r.c->applyConfig(cfg);
+                CHECK(r.ready());
+                CHECK(r.c->loadGCodeString(start == 0 ? "G21 G90\nM3 S500\nG1 X20 F3000\nM0\nG1 X70\nM5\nM30\n"
+                                                      : "G21 G90\nM3 S500\nG0 X10\nG1 X20 F3000\nG1 X40\nM5\nG0 X60\nM3\nG0 Y0\nG4 P0.2\nG1 X70\nM5\nM30\n"));
+                r.c->setNextGCodeLine(static_cast<size_t>(start));
+                const size_t from = r.g->receivedLines().size();
+                r.c->startJob();
+                CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+                if (start == 0) {
+                    CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold; }, 5000));
+                    r.c->startJob();
+                    CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+                }
+                CHECK(r.idle(15000));
+                CHECK(near(r.g->position()[0], 70.0));
+                const double want = start == 0 ? 0.0 : 0.2; // The G4 of the program
+                const auto cuts = r.g->finishedCuts();
+                const bool power = !cuts.empty() && std::all_of(cuts.begin(), cuts.end(), [](const auto& c) { return near(c.s, 500.0); });
+                CHECK(power);
+                const bool ok = power && std::abs(r.g->dwell_beam_s - want) < 0.01;
+                CHECK(ok);
+                if (ok) continue;
+                std::printf("  %s, M%d, start at line %d: %.2f s standing with the beam on, wanted %.2f\n", b.name, dynamic ? 4 : 3,
+                            start + 1, r.g->dwell_beam_s, want);
+                const auto lines = r.g->receivedLines();
+                for (size_t i = from; i < lines.size(); ++i) std::printf("    sent: %s\n", lines[i].c_str());
+            }
+        }
+    }
+    std::printf("  -> done\n");
+}
+
+// Air Post-Flow Delay: after the last cutting move the air stays on at least this long. The head moves on meanwhile, only
+// the rest at the end of a program is waited for
+void testLaserAirPostflow() {
+    std::printf("[Test 19c] Laser: the air stays on after the beam...\n");
+    struct Seen { std::vector<std::string> lines; std::vector<double> tails; core::TelemetrySnapshot end; bool flood = false; };
+    auto run = [](Rig& r, const char* gcode, double postflow, bool auto_air = true) {
+        useLaser(r);
+        auto cfg = r.c->getConfig();
+        cfg.laser.auto_air_assist = auto_air;
+        cfg.laser.air_preflow_s = 0.2f;
+        cfg.laser.air_postflow_s = static_cast<float>(postflow);
+        r.c->applyConfig(cfg);
+        CHECK(r.ready());
+        CHECK(r.c->loadGCodeString(gcode));
+        const size_t from = r.g->receivedLines().size(), tails = r.g->airTails().size();
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+        CHECK(r.idle(20000));
+        Seen s;
+        s.lines = r.g->receivedLines();
+        s.lines.erase(s.lines.begin(), s.lines.begin() + static_cast<std::ptrdiff_t>(from));
+        s.tails = r.g->airTails();
+        s.tails.erase(s.tails.begin(), s.tails.begin() + static_cast<std::ptrdiff_t>(tails));
+        s.end = r.t();
+        s.flood = r.g->flood;
+        return s;
+    };
+    auto count = [](const Seen& s, const std::string& line) { return std::count(s.lines.begin(), s.lines.end(), line); };
+    auto check = [](const Seen& s, bool ok, const char* what) {
+        CHECK(ok);
+        if (ok) return;
+        std::printf("    %s; air after the beam:", what);
+        for (const double t : s.tails) std::printf(" %.2f s", t);
+        std::printf("\n");
+        for (const auto& l : s.lines) std::printf("    sent: %s\n", l.c_str());
+    };
+    auto airOn = [](const Seen& s) { return s.flood && (s.end.outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) != 0; };
+    auto airOff = [](const Seen& s) { return !s.flood && (s.end.outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0; };
+    for (const auto& b : kBoards) {
+        auto setup = [](FakeGrbl& g) { g.setSetting(32, "1"); g.time_scale = 5.0; };
+        {
+            // A short way to the second cut: the air stays on, and nothing is waited for. A way of 1 s to the third: off
+            // after it, and the pre-flow comes again. The last cut ends the program: the whole time is waited for
+            Rig r(b.f, b.id, setup);
+            const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F3000\nM5\nG0 X7\nM4\nG1 X12\nM5\nG0 X62\nG0 X64\nG0 X66\nM4\nG1 X70\nM5\nM30\n", 0.5);
+            check(s, s.tails.size() == 2 && s.tails[0] > 0.49 && s.tails[1] > 0.49 && s.tails[1] < 2.0, "three cuts");
+            check(s, count(s, "M8") == 2 && count(s, "G4P0.2") == 2 && count(s, "G4P0.5") == 1 && airOff(s), "three cuts");
+            CHECK(near(r.g->position()[0], 70.0));
+            std::printf("  %s: air after the beam", b.name);
+            for (const double t : s.tails) std::printf(" %.2f s", t);
+            std::printf("\n");
+        }
+        {
+            // The way home takes longer than the post-flow: no wait at the end, also without M30 and with M5 only there
+            Rig r(b.f, b.id, setup);
+            const auto s = run(r, "G21 G90\nM4 S500\nG1 X60 F3000\nG0 X0\nM5\n", 0.5);
+            check(s, s.tails.size() == 1 && s.tails[0] > 0.49 && count(s, "G4P0.5") == 0 && airOff(s), "way home, no M30");
+            // The program has the air on itself and does not end with M30: it stays on
+            const auto m8 = run(r, "G21 G90\nM8\nM4 S500\nG1 X5 F3000\nM5\nG0 X60\n", 0.5);
+            check(m8, m8.tails.empty() && airOn(m8), "M8 in the program");
+            // ...and with M30 it goes off
+            const auto m30 = run(r, "G21 G90\nM8\nM4 S500\nG1 X5 F3000\nM5\nM30\n", 0.5);
+            check(m30, !m30.tails.empty() && m30.tails.back() > 0.49 && airOff(m30), "M8 and M30 in the program");
+            // Without auto air assist nothing is added
+            const auto manual = run(r, "G21 G90\nM8\nM4 S500\nG1 X9 F3000\nM5\nM9\nG0 X60\nM30\n", 0.5, false);
+            check(manual, manual.tails.size() == 1 && manual.tails[0] < 0.4 && count(manual, "G4P0.5") == 0 && airOff(manual), "auto off");
+        }
+        {
+            // Twice the feed on a slow move without the beam: still long enough
+            Rig r(b.f, b.id, setup);
+            CHECK(r.ready());
+            r.c->setFeedOverride(200.0f);
+            const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F600\nM5\nG1 X15\nG0 X16\nG0 X60\nG0 X61\nM30\n", 0.8);
+            check(s, s.tails.size() == 1 && s.tails[0] > 0.79 && count(s, "G4P0.8") == 0 && airOff(s), "feed override");
+        }
+        {
+            // A long wait at the end: the board is silent about it for seconds and the program still ends well. Stop ends it
+            Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(32, "1"); g.time_scale = 1.5; });
+            const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F3000\nM5\nM30\n", 4.0);
+            check(s, s.tails.size() == 1 && s.tails[0] > 3.99 && s.tails[0] < 5.0 && airOff(s), "long post-flow");
+            CHECK(r.t().active_fault_message.empty());
+            CHECK(r.c->loadGCodeString("G21 G90\nM4 S500\nG1 X9 F3000\nM5\nM30\n"));
+            r.c->startJob();
+            CHECK(waitFor([&] { return r.g->flood && near(r.g->position()[0], 9.0) && !r.g->spindle_on; }, 4000));
+            r.c->stopJob();
+            CHECK(waitFor([&] { return !r.g->flood; }, 1000));
+            CHECK(r.idle(3000));
+            CHECK((r.t().outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0);
+        }
+    }
+    {
+        // The axis speeds are not known: the time on the way is not counted, the air stays on until the end
+        Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, [](FakeGrbl& g) { g.reject_substring = "$$"; g.reject_code = 3; g.time_scale = 5.0; });
+        const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F3000\nM5\nG0 X60\nG0 X61\nM30\n", 0.5);
+        check(s, s.tails.size() == 1 && s.tails[0] > 1.49 && count(s, "G4P0.5") == 1 && airOff(s), "unknown axis speeds");
+    }
+    std::printf("  -> done\n");
+}
+
+// M0 / M1: spindle, torch and beam are off on the board while the operator is at the machine (before the fix the app showed
+// them off and the board kept them on, also with M5 before M0), and come on again only as the program says
+void testProgramStopOutputs() {
+    std::printf("[Test 19d] Program stop: spindle, torch, beam and air are off...\n");
+    enum class Kind { Mill, Plasma, Laser };
+    for (const auto kind : {Kind::Mill, Kind::Plasma, Kind::Laser}) {
+        const char* name = kind == Kind::Mill ? "mill" : kind == Kind::Plasma ? "plasma" : "laser";
+        for (const auto& b : kBoards) {
+            Rig r(b.f, b.id, [&](FakeGrbl& g) { g.time_scale = 5.0; if (kind == Kind::Laser) g.setSetting(32, "1"); });
+            if (kind == Kind::Laser) useLaser(r);
+            auto cfg = r.c->getConfig();
+            cfg.is_mill = kind == Kind::Mill;
+            if (kind == Kind::Plasma) cfg.operation_mode = core::OperationMode::Plasma;
+            cfg.thc.enabled = false;
+            cfg.spindle_ramp_up_s = 0.1;
+            cfg.laser.dynamic_power_m4 = false; // M3: the beam would burn at full power where the head stands
+            cfg.laser.air_postflow_s = 0.5f;
+            r.c->applyConfig(cfg);
+            CHECK(r.ready());
+            for (const bool m5 : {true, false}) {
+                const std::string gcode = std::string("G21 G90\nG0 X0\nM3 S500\nG1 X5 F3000\n") + (m5 ? "M5\n" : "") + "M0\n" +
+                                          (m5 ? "G0 X9\nM3\n" : "") + "G1 X20 F3000\nM5\nM30\n";
+                CHECK(r.c->loadGCodeString(gcode));
+                const size_t starts = r.g->spindleOnAt().size(), tails = r.g->airTails().size();
+                r.c->startJob();
+                CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold; }, 8000));
+                const auto t = r.t();
+                const bool off = !r.g->spindle_on && !r.g->flood && (t.outputs_bitmask & 0x0F) == 0 && !t.torch_or_spindle_on;
+                CHECK(off);
+                CHECK(near(r.g->position()[0], 5.0));
+                CHECK(t.active_fault_message.find("Program stop") != std::string::npos);
+                if (!off) std::printf("    %s %s: board output %d air %d, app shows %u\n", name, b.name, int(r.g->spindle_on), int(r.g->flood), unsigned(t.outputs_bitmask));
+                if (kind == Kind::Laser) CHECK(r.g->airTails().size() == tails + 1 && r.g->airTails().back() > 0.49);
+                ms(300);
+                CHECK(!r.g->spindle_on);
+                r.c->startJob();
+                CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 3000));
+                CHECK(r.idle(8000));
+                CHECK(near(r.g->position()[0], 20.0));
+                const auto at = r.g->spindleOnAt();
+                const bool again = at.size() == starts + 2 && near(at.back()[0], m5 ? 9.0 : 5.0); // On again where it is needed
+                CHECK(again);
+                if (!again) {
+                    std::printf("    %s %s, %s M5: on at", name, b.name, m5 ? "with" : "without");
+                    for (size_t i = starts; i < at.size(); ++i) std::printf(" X%.2f", at[i][0]);
+                    std::printf("\n");
+                    const auto ls = r.g->receivedLines();
+                    for (size_t i = ls.size() > 26 ? ls.size() - 26 : 0; i < ls.size(); ++i) std::printf("    sent: %s\n", ls[i].c_str());
+                }
+                CHECK(!r.g->spindle_on && !r.g->flood);
+            }
+        }
+    }
+    {
+        // Flood that the program switched on stays on at the stop
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 5.0; });
+        CHECK(r.ready());
+        CHECK(r.c->loadGCodeString("G21 G90\nM8\nM3 S500\nG1 X5 F3000\nM0\nG1 X9\nM30\n"));
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold; }, 8000));
+        CHECK(!r.g->spindle_on && r.g->flood);
+        r.c->stopJob();
+        CHECK(r.idle(4000));
+    }
+    std::printf("  -> done\n");
+}
+
+void testJogCancel() {
+    std::printf("[Test 20] Jog cancel with lines the board has not read yet...\n");
+    for (const auto& b : kBoards) {
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.time_scale = 1.0; });
+        CHECK(r.ready());
+        for (int unread_ms : {50, 75, 100}) { // The cancel must come before the buffered motion ends
+            holdJog(r, 0.5, 300);
+            r.g->freeze_lines = true; // Lines arrive, the board is too busy to read them
+            holdJog(r, 0.5, unread_ms);
+            r.c->jogStopAxis(core::Axis::X);
+            ms(150);
+            r.g->freeze_lines = false;
+            CHECK(r.idle(3000));
+            // The next command must get through: a new jog
+            const double from = r.g->position()[0];
+            r.c->jogStep(core::Axis::X, -1.0, 1500.0);
+            CHECK(waitFor([&] { return r.g->position()[0] < from - 0.9; }, 2000));
+            CHECK(r.idle(3000));
+        }
+        const double x = r.g->position()[0];
+        ms(300);
+        CHECK(near(r.g->position()[0], x, 0.001));
+        CHECK(r.c->executeMdiCommand("G0 X5"));
+        CHECK(waitFor([&] { return near(r.g->position()[0], 5.0); }, 4000));
+        CHECK(r.idle(3000));
+        // A step jog, stopped before the board has read it
+        r.g->freeze_lines = true;
+        r.c->jogStep(core::Axis::X, 50.0, 1200.0);
+        ms(60);
+        r.c->stopJob();
+        ms(100);
+        r.g->freeze_lines = false;
+        CHECK(r.idle(4000));
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+void testSlowJog() {
+    std::printf("[Test 20b] A slow jog keeps its speed...\n");
+    // 535 mm/min at 5 %: 0.446 mm/s, chunks of 0.0223 mm that are sent as 0.022
+    Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; g.setSetting(110, "535.000"); });
+    CHECK(r.ready());
+    holdJog(r, 0.05, 1000);
+    double x = r.g->position()[0], slowest = 1e9, fastest = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        holdJog(r, 0.05, 4000);
+        const double now_x = r.g->position()[0];
+        const double v = (now_x - x) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        slowest = std::min(slowest, v);
+        fastest = std::max(fastest, v);
+        x = now_x;
+    }
+    CHECK(slowest > 0.41 && fastest < 0.48);
+    std::printf("  -> done (%.3f to %.3f mm/s over 24 s)\n", slowest, fastest);
+}
+
+// grblHAL takes about 0.1 s of motion out of its planner in advance: with less than that queued it slows down between
+// the jog lines, although the emulator with its even speed shows nothing
+void testJogLead() {
+    std::printf("[Test 20d] Continuous jogs keep enough motion queued...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; });
+    CHECK(r.ready());
+    for (const double ratio : {0.05, 0.3, 1.0}) {
+        holdJog(r, ratio, 700);
+        r.g->jog_queue_s = 1e9;
+        holdJog(r, ratio, 1500);
+        const double least = r.g->jog_queue_s;
+        r.c->jogStopAxis(core::Axis::X);
+        CHECK(r.idle(3000));
+        CHECK(least > 0.1 && least < 0.35);
+        std::printf("  -> %.0f %%: at least %.3f s\n", ratio * 100, least);
+    }
+}
+
+// The same hang in a feed hold: Stop frees the board and keeps the position, a pause says what to do
+void testHoldHang() {
+    std::printf("[Test 20e] A board that hangs in a feed hold...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; });
+    CHECK(r.ready());
+    for (const bool pause : {false, true}) {
+        CHECK(r.c->loadGCodeString("G21 G90\nM3 S500\nG1 X100 F600\n"));
+        r.g->hold_hangs = 1;
+        const int resets = r.g->resets;
+        const double from = r.g->position()[0];
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->position()[0] > from + 2.0; }, 4000));
+        if (pause) {
+            r.c->pauseJob();
+            CHECK(waitFor([&] { return r.t().active_fault_message.find("press Stop") != std::string::npos; }, 3000));
+            CHECK(r.t().state == core::ControllerState::PausedHold && r.g->resets == resets);
+        }
+        r.c->stopJob();
+        CHECK(r.idle(3000)); // Before: 10 s, then an alarm
+        CHECK(r.g->resets == resets + 1 && !r.g->spindle_on && !r.t().torch_or_spindle_on);
+        CHECK(near(r.t().machine_pos_mm[0], r.g->position()[0], 0.01));
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+// Without homing the position of the last exit is kept: the board's own count must not show up first
+void testPositionAfterConnect() {
+    std::printf("[Test 20f] The saved position right after connecting...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.pos = {50.0, 0.0, 0.0, 0.0}; });
+    double wrong = 0.0;
+    CHECK(waitFor([&] {
+        const auto t = r.t();
+        wrong = std::max(wrong, std::abs(t.machine_pos_mm[0]));
+        return !t.firmware_version.empty();
+    }, 5000));
+    for (int i = 0; i < 300; ++i) { wrong = std::max(wrong, std::abs(r.t().machine_pos_mm[0])); ms(1); }
+    CHECK(wrong < 0.001);
+    std::printf("  -> done\n");
+}
+
+// As a real grblHAL board does it: every reset forgets which axes are homed, and only a complete report tells
+void testHomingAfterReset() {
+    std::printf("[Test 20g] grblHAL forgets its homing at a reset, and may ask for homing first...\n");
+    {
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId);
+        CHECK(r.ready());
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().axis_homed[0] && r.t().axis_homed[2]; }, 4000));
+        CHECK(r.idle(3000));
+        // Connecting again without a reset: still homed
+        r.c->disconnect();
+        CHECK(r.c->connect());
+        CHECK(waitFor([&] { return !r.t().firmware_version.empty() && !r.t().board_connecting; }, 5000));
+        CHECK(waitFor([&] { return r.t().axis_homed[0]; }, 1000));
+        CHECK(r.ready());
+        CHECK(r.c->executeMdiCommand("G1 X200 F600"));
+        CHECK(waitFor([&] { return r.g->currentState() == "Run"; }, 2000));
+        r.c->stopJob(); // Ends with a reset
+        CHECK(r.idle(4000));
+        CHECK(waitFor([&] { return !r.t().axis_homed[0] && !r.t().axis_homed[2]; }, 1000));
+        CHECK(r.t().active_fault_message != "Stopping...");
+    }
+    {
+        // $22 = 5, "Homing on startup required": $X is refused, homing must still be possible
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.setSetting(22, "5"); g.state = "Alarm"; });
+        CHECK(r.connected());
+        CHECK(r.c->resetFromEStop());
+        CHECK(waitFor([&] { return r.t().active_fault_message.find("HOME ALL") != std::string::npos; }, 2000));
+        CHECK(r.t().state == core::ControllerState::Idle);
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().axis_homed[0] && r.t().axis_homed[2]; }, 4000));
+        CHECK(jogWorks(r));
+        // The same after an alarm that needs a reset
+        r.g->raiseAlarm(2);
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::EStop; }, 2000));
+        CHECK(r.c->resetFromEStop());
+        CHECK(waitFor([&] { return r.t().active_fault_message.find("HOME ALL") != std::string::npos; }, 3000));
+        CHECK(r.t().state == core::ControllerState::Idle && !r.t().axis_homed[0]);
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().axis_homed[0]; }, 4000));
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+// The byte that asks grblHAL for a full report (0x87) starts a macro on FluidNC
+void testNoMacroByMistake() {
+    std::printf("[Test 20i] FluidNC on a board profile set to grblHAL: no macro is started...\n");
+    Rig r(FakeGrbl::Flavour::FluidNC, board::kGrblHalBoardId, [](FakeGrbl& g) { g.quiet_open = true; });
+    CHECK(r.ready());
+    r.c->triggerEStop();
+    ms(500);
+    CHECK(r.c->resetFromEStop());
+    CHECK(jogWorks(r));
+    CHECK(r.g->macros_run == 0);
+    std::printf("  -> done\n");
+}
+
+// A FluidNC board that was already locked by a limit switch when the app connected: it answers $X with ok and stays locked
+void testConnectInCriticalAlarm() {
+    std::printf("[Test 20j] FluidNC locked before the app connected: RESET E-STOP resets it...\n");
+    Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, [](FakeGrbl& g) { g.quiet_open = true; g.raiseAlarm(1); });
+    CHECK(r.connected());
+    CHECK(r.t().firmware_version == "FluidNC v4.1.1 (fake)");
+    CHECK(r.t().firmware_state == "Alarm");
+    const int resets = r.g->resets;
+    CHECK(r.c->resetFromEStop());
+    CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && r.t().firmware_state == "Idle"; }, 3000));
+    CHECK(r.g->resets == resets + 1);
+    CHECK(jogWorks(r));
+    // Its E-stop input is known and shown
+    r.g->pressEstop(true);
+    CHECK(waitFor([&] { return r.t().estop_input_active; }, 2000));
+    CHECK(!r.c->resetFromEStop());
+    r.g->pressEstop(false);
+    CHECK(waitFor([&] { return !r.t().estop_input_active; }, 2000));
+    CHECK(r.c->resetFromEStop());
+    CHECK(jogWorks(r));
+    std::printf("  -> done\n");
+}
+
+// An Arduino that is still starting when the app asks its first questions, with another board selected
+void testLateStart() {
+    std::printf("[Test 20m] A board that starts later than expected...\n");
+    Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblHalBoardId, [](FakeGrbl& g) { g.start_ms = 900; });
+    CHECK(r.connected());
+    ms(300);
+    CHECK(r.t().firmware_version.find("1.1h") != std::string::npos);
+    CHECK(r.t().active_fault_message.find("grblHAL is selected") != std::string::npos);
+    CHECK(r.t().board_status_text.find("restarted") == std::string::npos);
+    CHECK(r.ready());
+    CHECK(r.t().active_fault_message.empty());
+    CHECK(jogWorks(r));
+    std::printf("  -> done\n");
+}
+
+// Seen on an Arduino Nano: now and then an "ok" gets lost on the way. The line was carried out, and the app goes on
+void testLostAnswers() {
+    std::printf("[Test 20l] Answers that get lost on the connection...\n");
+    for (const auto& k : {std::pair<FakeGrbl::Flavour, const char*>{FakeGrbl::Flavour::Grbl11, board::kGrblBoardId},
+                          {FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId}}) {
+        Rig r(k.first, k.second, [](FakeGrbl& g) { g.time_scale = 20.0; });
+        CHECK(r.ready());
+        r.g->lose_ok_every = 1; // The only answer of a jog and of an MDI line
+        r.c->jogStep(core::Axis::X, 2.0, 3000.0);
+        ms(400);
+        r.g->lose_ok_every = 0;
+        CHECK(near(r.g->position()[0], 2.0));
+        CHECK(r.idle(4000));
+        r.g->lose_ok_every = 1;
+        CHECK(r.c->executeMdiCommand("G0 X0"));
+        ms(400);
+        r.g->lose_ok_every = 0;
+        CHECK(r.idle(4000));
+        CHECK(near(r.g->position()[0], 0.0));
+        std::string prog = "G1 F3000\n";
+        for (int i = 1; i <= 700; ++i) prog += "G1 X" + std::to_string(i * 0.1) + " Y" + std::to_string(i % 2) + "\n";
+        CHECK(r.c->loadGCodeString(prog));
+        r.g->oks_lost = 0;
+        r.g->lose_ok_every = 47;
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle; }, 30000));
+        r.g->lose_ok_every = 0;
+        CHECK(r.idle(5000));
+        CHECK(r.g->oks_lost >= 14);
+        CHECK(near(r.g->position()[0], 70.0));
+        if (k.first == FakeGrbl::Flavour::Grbl11) CHECK(!r.g->overflowed); // grblHAL reports a larger buffer
+        CHECK(jogWorks(r));
+    }
+    std::printf("  -> done\n");
+}
+
+// Seen on a real FluidNC 4.1.1 board: $110 and the like can only be read, and a jog is shortened at the end of the travel
+void testFluidNcRules() {
+    std::printf("[Test 20k] FluidNC: read-only $ settings, jogs shortened to the travel...\n");
+    Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, [](FakeGrbl& g) { g.setSetting(20, "1"); g.pos = {-6.0, -5.0, -5.0, 0.0}; });
+    CHECK(r.ready());
+    CHECK(r.c->sendBoardConsoleLine("$110=600"));
+    CHECK(waitFor([&] { for (const auto& e : r.c->getBoardLog(0)) if (e.text == "error:162") return true; return false; }, 2000));
+    CHECK(r.idle(2000));
+    r.c->jogStep(core::Axis::X, 500.0, 3000.0);
+    CHECK(waitFor([&] { return near(r.g->position()[0], 0.0); }, 5000));
+    CHECK(r.idle(3000));
+    CHECK(r.t().state == core::ControllerState::Idle);
+    holdJog(r, 1.0, 600); // Held against the end: nothing moves, nothing is refused, and the way back works
+    r.c->jogStopAxis(core::Axis::X);
+    CHECK(r.idle(3000));
+    CHECK(jogWorks(r));
+    std::printf("  -> done\n");
+}
+
+// A jog key held at the end of the travel: the board refuses lines (error 15), the app must not repeat them
+void testJogTravelEnd() {
+    std::printf("[Test 20h] A jog held at the end of the travel...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) {
+        g.time_scale = 1.0; g.setSetting(20, "1"); g.setSetting(110, "1200.000"); g.pos = {-6.0, -5.0, -5.0, 0.0};
+    });
+    CHECK(r.ready());
+    holdJog(r, 1.0, 2500);
+    CHECK(r.t().active_fault_message.find("soft limit") != std::string::npos);
+    const double x = r.g->position()[0];
+    CHECK(x <= 0.001 && x > -1.5); // Up to the limit, less than one more jog line (20 mm/s x 0.05 s) away
+    size_t errors = 0;
+    for (const auto& e : r.c->getBoardLog(0)) if (e.text == "error:15") ++errors;
+    CHECK(errors >= 1 && errors <= 8);
+    // The other direction works at once, and the first one after the key was released
+    for (int i = 0; i < 40; ++i) { r.c->jogStartContinuous(core::Axis::X, false, 1.0); ms(25); }
+    r.c->jogStopAxis(core::Axis::X);
+    CHECK(r.idle(3000));
+    const double back = r.g->position()[0];
+    CHECK(back < x - 5.0);
+    holdJog(r, 1.0, 200);
+    r.c->jogStopAxis(core::Axis::X);
+    CHECK(r.idle(3000));
+    CHECK(r.g->position()[0] > back + 1.0);
+    std::printf("  -> stopped at X%.3f, %zu refused lines\n", x, errors);
+}
+
+// Seen on a real grblHAL board with $120 = 10: a cancelled jog can stay in state "Jog" at rest until a reset
+void testJogHang() {
+    std::printf("[Test 20c] A board that hangs while stopping a jog...\n");
+    Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; });
+    CHECK(r.ready());
+    for (const bool step : {false, true}) {
+        CHECK(r.c->executeMdiCommand("M3 S500"));
+        CHECK(waitFor([&] { return r.g->spindle_on && r.t().torch_or_spindle_on; }, 2000));
+        CHECK(r.idle(3000));
+        r.g->jog_hangs = 1;
+        const int resets = r.g->resets;
+        if (step) {
+            r.c->jogStep(core::Axis::X, 20.0, 600.0);
+            ms(300);
+            r.c->stopJob();
+        } else {
+            holdJog(r, 0.5, 200);
+            r.c->jogStopAxis(core::Axis::X);
+        }
+        CHECK(waitFor([&] { return r.g->resets == resets + 1; }, 3000));
+        const double x = r.g->position()[0];
+        CHECK(r.idle(3000)); // Not in E-stop: the axes stood still
+        CHECK(near(r.g->position()[0], x, 0.001) && near(r.t().machine_pos_mm[0], x, 0.01));
+        CHECK(!r.g->spindle_on && !r.t().torch_or_spindle_on); // Off, and it stays off
+        CHECK(r.t().active_fault_message.find("hung") != std::string::npos);
+        CHECK(!logHas(r, "The board restarted"));
+        CHECK(jogWorks(r));
+        CHECK(r.g->resets == resets + 1 && !r.g->spindle_on);
+    }
+    // Connecting to a board that already hangs
+    r.g->jog_hangs = 1;
+    for (const char* text : {"$J=G91G21X20F600\n", "\x85"}) {
+        r.g->write(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+        ms(200);
+    }
+    r.c->disconnect();
+    ms(300);
+    CHECK(r.g->currentState() == "Jog");
+    CHECK(r.c->connect());
+    CHECK(waitFor([&] { return !r.t().firmware_version.empty() && !r.t().board_connecting; }, 9000));
+    CHECK(r.ready());
+    CHECK(jogWorks(r));
+    std::printf("  -> done\n");
+}
+void testRapidOverride() {
+    std::printf("[Test 21] Rapid override after Stop, and changed on the board...\n");
+    Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 4.0; });
+    CHECK(r.ready());
+    r.c->setRapidOverride(25.0f);
+    CHECK(waitFor([&] { return r.g->rapid_ov == 25; }, 2000));
+    ms(1300);
+    CHECK(r.c->executeMdiCommand("G1 X200 F600"));
+    CHECK(waitFor([&] { return r.g->position()[0] > 1.0; }, 3000));
+    const int resets = r.g->resets;
+    r.c->stopJob(); // The reset puts the board back to 100 %
+    CHECK(r.idle());
+    CHECK(r.g->resets == resets + 1);
+    CHECK(waitFor([&] { return r.g->rapid_ov == 25 && near(r.t().rapid_override_pct, 25.0); }, 2000));
+    // The board's own buttons win, and the app can go back to the earlier value
+    ms(1300);
+    { const uint8_t c = 0x95; r.g->write(&c, 1); }
+    ms(1500);
+    CHECK(r.g->rapid_ov == 100 && near(r.t().rapid_override_pct, 100.0));
+    r.c->setRapidOverride(25.0f);
+    CHECK(waitFor([&] { return r.g->rapid_ov == 25; }, 2000));
+    std::printf("  -> done\n");
+}
+
+void testFirmwareDetails() {
+    std::printf("[Test 22] $S on FluidNC, line length, grblHAL without legacy commands, laser mode on a mill...\n");
+    {
+        Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId);
+        CHECK(r.ready());
+        r.c->requestFirmwareSettings();
+        CHECK(waitFor([&] { return r.c->getFirmwareSettings().yaml && !r.t().board_busy; }, 3000));
+        const size_t n = r.c->getFirmwareSettings().items.size();
+        CHECK(n > 0);
+        CHECK(r.c->sendBoardConsoleLine("$S"));
+        CHECK(waitFor([&] { return logHas(r, "$Config/Filename"); }, 2000));
+        ms(300);
+        CHECK(r.c->getFirmwareSettings().items.size() == n);
+    }
+    {
+        // The longest line GRBL 1.1 takes has 79 characters
+        CHECK(board::grbl::defaultProfile(board::grbl::Flavour::Grbl11).max_line_chars == 79);
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        CHECK(r.ready());
+        CHECK(r.c->sendBoardConsoleLine("G4P0" + std::string(75, '0')));
+        ms(300);
+        CHECK(!logHas(r, "error:11"));
+        CHECK(r.c->sendBoardConsoleLine("G4P0" + std::string(76, '0')));
+        CHECK(waitFor([&] { return logHas(r, "error:11"); }, 2000));
+    }
+    {
+        // RT-: ? ! ~ after a $ command are text. Homing polls the status for a second, the next command must be intact
+        Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.legacy_rt = false; g.time_scale = 1.0; });
+        CHECK(r.ready());
+        CHECK(r.c->getFirmwareSettings().items.size() > 10);
+        r.c->homeAllAxes();
+        CHECK(waitFor([&] { return r.t().axis_homed[0]; }, 4000));
+        CHECK(r.idle());
+        CHECK(r.c->executeMdiCommand("G0 X-3"));
+        CHECK(waitFor([&] { return near(r.g->position()[0], -3.0); }, 3000));
+        CHECK(!logHas(r, "error:"));
+        CHECK(!r.g->sawLineContaining("?"));
+        const auto caps = r.c->getBoardCapabilities();
+        std::string t_label;
+        for (const auto& p : caps.io) if (p.status_letter == 'T') t_label = p.label;
+        CHECK(t_label == "Optional stop");
+    }
+    for (const bool laser_mode : {true, false}) {
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [&](FakeGrbl& g) { g.setSetting(32, laser_mode ? "1" : "0"); });
+        CHECK(r.ready());
+        CHECK(r.c->loadGCodeString("G0 X5\nM3 S1000\nG1 X10 F600\nM5\n"));
+        const auto check = r.c->getProgramCheck();
+        CHECK(check && hasIssue(*check, core::ProgramIssueKind::Warning, "laser mode ($32 = 1)") == laser_mode);
+    }
+    std::printf("  -> done\n");
+}
+
+void testBoardButtons() {
+    std::printf("[Test 23] Door, feed hold and cycle start buttons on the board during a job...\n");
+    for (const auto& b : kBoards) {
+        Rig r(b.f, b.id, [](FakeGrbl& g) { g.time_scale = 4.0; });
+        CHECK(r.ready());
+        CHECK(r.c->loadGCodeString("G1 X60 F600\nG1 X0\n"));
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->position()[0] > 2.0; }, 4000));
+        r.g->pressFeedHold();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold && r.g->currentState() == "Hold:0"; }, 2000));
+        ms(300);
+        r.g->pressCycleStart();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
+        ms(300);
+        r.g->openDoor(true);
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold; }, 2000));
+        CHECK(r.t().active_fault_message.find("Door") != std::string::npos);
+        const double x = r.g->position()[0];
+        ms(300);
+        CHECK(near(r.g->position()[0], x, 0.001));
+        r.g->openDoor(false);
+        ms(300);
+        r.c->startJob();
+        CHECK(waitFor([&] { return std::abs(r.g->position()[0] - x) > 1.0; }, 3000));
+        CHECK(r.idle(15000));
+        CHECK(near(r.g->position()[0], 0.0));
+    }
+    std::printf("  -> done\n");
+}
+
 } // namespace
 
-int main() {
+// board_tests                all tests
+// board_tests --part 2/4     every 4th test, starting with the 2nd: the parts can run at the same time
+int main(int argc, char** argv) {
     core::MachineController::setHardwareAccessEnabled(false);
+    size_t part = 1, parts = 1;
+    if (argc > 1 && std::string(argv[1]) == "plasma") {
+        testBoardThc();
+        testTouchOffBeforePierce();
+        std::printf("%d of %d plasma checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "stop") {
+        testProgramStopOutputs();
+        std::printf("%d of %d program stop checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "laser") {
+        testLaserPowerChanges();
+        testLaserAirPreflow();
+        testLaserAirPostflow();
+        testLaserStartInTheMiddle();
+        std::printf("%d of %d laser checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 2 && std::string(argv[1]) == "--part") {
+        if (std::sscanf(argv[2], "%zu/%zu", &part, &parts) != 2 || part < 1 || part > parts) {
+            std::printf("Usage: board_tests [--part N/M | plasma | laser | stop]\n");
+            return 2;
+        }
+    }
     std::printf("====================================================\n");
     std::printf("BOARD TESTS (GRBL 1.1, grblHAL, FluidNC on FakeGrbl)\n");
     std::printf("====================================================\n");
-    testMessages();
-    testEmitter();
-    testConnect(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1");
-    testConnect(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL");
-    testConnect(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC");
-    testManualControl();
-    testHomingAndProbing();
-    testProbingSequences();
-    testJob();
-    testMachineCoordinateJob();
-    testLineTracking();
-    testArcs();
-    testLaserS0();
-    testBoardThc();
-    testHoldStopEstop();
-    testErrorsAndRestart();
-    testSettingsAndConsole();
-    testFlowControl();
-    testSettingsFile();
-    testFourthAxis();
-    testBoardTexts();
-    testEstopWhileConnecting();
-    testBoardChecks();
-    testBoardReport();
+    const std::function<void()> tests[] = {
+        testMessages,
+        testEmitter,
+        [] { testConnect(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1"); },
+        [] { testConnect(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL"); },
+        [] { testConnect(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC"); },
+        testManualControl,
+        testJogSpeedChange,
+        testHomingAndProbing,
+        testEndStopCheck,
+        testProbingSequences,
+        testJob,
+        testMachineCoordinateJob,
+        testLineTracking,
+        testArcs,
+        testLaserS0,
+        testBoardThc,
+        testTouchOffBeforePierce,
+        testHoldStopEstop,
+        testErrorsAndRestart,
+        testSettingsAndConsole,
+        testStepsCalibration,
+        testFlowControl,
+        testSettingsFile,
+        testFourthAxis,
+        testBoardTexts,
+        testEstopWhileConnecting,
+        testBoardChecks,
+        testBoardReport,
+        testLimitAlarmRecovery,
+        testEstopInput,
+        testStopWhileHoming,
+        testHomingResults,
+        testTinyArcs,
+        testLaserPowerChanges,
+        testLaserAirPreflow,
+        testLaserAirPostflow,
+        testLaserStartInTheMiddle,
+        testProgramStopOutputs,
+        testJogCancel,
+        testSlowJog,
+        testJogHang,
+        testJogLead,
+        testHoldHang,
+        testPositionAfterConnect,
+        testHomingAfterReset,
+        testNoMacroByMistake,
+        testConnectInCriticalAlarm,
+        testFluidNcRules,
+        testLostAnswers,
+        testLateStart,
+        testJogTravelEnd,
+        testRapidOverride,
+        testFirmwareDetails,
+        testBoardButtons,
+    };
+    for (size_t i = part - 1; i < std::size(tests); i += parts) tests[i]();
     std::printf("====================================================\n");
     if (g_failures == 0) {
         std::printf("ALL BOARD TESTS PASSED (%d checks)\n", g_checks);

@@ -1,0 +1,22 @@
+# Board Settings on FluidNC
+keywords: fluidnc yaml configuration file config tree axes motor0 pins esp32 restart lost keep permanent
+
+FluidNC keeps its settings in a configuration file on the board. The groups have the names used in that file.
+
+image: connection_fluidnc.png
+@ 3,74,172,23 | left | Result | How many values were read.
+@ 3,98,417,57 | right | Important | Changes are lost when the board restarts.
+@ 12,195,420,29 | left | Group | Settings of the X axis.
+@ 12,231,420,29 | right | Motor | Settings of the first motor of X.
+
+## Keep a change
+
++ Try the value here. It works at once.
++ When it is right, open the web page of the board or your copy of the configuration file and enter the same value there.
++ Save the file on the board and restart it.
+
+Pins can only be changed in the file.
+
+tip: **Backup** also works here. Keep the file together with the configuration file of the board.
+
+see: connection/grbl_settings, connection/network

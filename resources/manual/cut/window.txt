@@ -1,0 +1,26 @@
+# The window of BreakoutCut
+keywords: breakoutcut plasma laser window overview mode switch torch settings sections differences
+
+BreakoutCut looks and works like BreakoutMill. This page shows what is different.
+
+image: cut_window.png
+@ 401,2,76,11 | left top 4 | Plasma or laser | Blue: the mode in use.
+@ 7,38,217,88 | left | Position | X, Y and Z. An A axis only when it is set up.
+@ 172,130,52,17 | left bottom 4 | Probe Z | For a touch plate, as on the mill.
+@ 734,62,221,52 | right | Plasma sections | The torch, its height, finding the sheet.
+@ 367,28,52,11 | right top 4 | Pierce points | Shows where the torch starts.
+@ 297,240,18,10 | left dot | Pierce point | Yellow circle: the torch starts here.
+@ 420,28,52,11 | right top 12 | Follow torch | Keeps the torch in the middle.
+@ 40,524,195,10 | left bottom 4 | Outputs | The first one is the torch or the laser.
+
+## Switch between plasma and laser
+
+Click **PLASMA** or **LASER** in the title bar while the machine is idle. The sections on the right, the outputs and the example program change with it. All other settings stay the same.
+
+warning: The same output fires the torch **and** the laser. Connect only one of them, the one that belongs to the mode.
+
+## Not in BreakoutCut
+
+Spindle, tool table, tool change, the probing routines and the camera overlay. Everything else in this manual is the same in both programs.
+
+see: cut/torch, laser/power, start/window

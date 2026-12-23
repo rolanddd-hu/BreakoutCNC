@@ -2,6 +2,7 @@
 #include "ui_common/theme.h"
 #include <imgui.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -104,15 +105,13 @@ void ToolTablePanel::render(
         const float avail = ImGui::GetContentRegionAvail().x;
         const char* lbl = "Tool in Spindle";
         const float lbl_w = ImGui::CalcTextSize(lbl).x;
-        const float load_w = ImGui::CalcTextSize("Load Tool (G43)").x + 32.0f;
-        const float g49_w  = ImGui::CalcTextSize("Cancel Offset (G49)").x + 32.0f;
+        const float btn_w = std::floor((avail - spacing) * 0.5f); // The buttons did not fit beside the field at 1920 x 1080
         if (spindle_tool_ <= 0) spindle_tool_ = std::max<int>(1, telemetry.current_tool_number);
         ImGui::BeginDisabled(!can_move && s != core::ControllerState::EStop);
-        ImGui::SetNextItemWidth(std::max(70.0f, avail - lbl_w - load_w - g49_w - spacing * 4.0f));
+        ImGui::SetNextItemWidth(std::max(70.0f, avail - lbl_w - spacing));
         ImGui::InputInt(lbl, &spindle_tool_);
         spindle_tool_ = std::clamp(spindle_tool_, 1, 255);
-        ImGui::SameLine();
-        if (ImGui::Button("Load Tool (G43)", ImVec2(load_w, 28.0f))) {
+        if (ImGui::Button("Load Tool (G43)", ImVec2(btn_w, 28.0f))) {
             controller.selectToolInSpindle(static_cast<uint16_t>(spindle_tool_));
         }
         if (ImGui::IsItemHovered()) {
@@ -120,7 +119,7 @@ void ToolTablePanel::render(
                               spindle_tool_, spindle_tool_);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel Offset (G49)", ImVec2(g49_w, 28.0f))) {
+        if (ImGui::Button("Cancel Offset (G49)", ImVec2(btn_w, 28.0f))) {
             controller.activateToolLengthOffset(0);
         }
         ImGui::EndDisabled();
@@ -142,15 +141,16 @@ void ToolTablePanel::render(
     std::vector<uint16_t> to_delete;
     const ImGuiTableFlags tflags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
     // Column widths: Length / Dia get the share they would have as stretch columns (weights 1.2 / 0.9 /
-    // 2.0 with Description), then the pixels saved by the narrower Tool column are moved to Dia.
-    // Description keeps stretching, so it ends up exactly as wide as before.
+    // 2.0 with Description), but Length is never narrower than its header and a value such as -12.3456.
+    // Description takes the rest.
     const float table_w   = ImGui::GetContentRegionAvail().x;
     const float cell_pad  = ImGui::GetStyle().CellPadding.x * 2.0f;
-    const float actions_w = ImGui::CalcTextSize("Measure").x + ImGui::CalcTextSize("Delete").x + 64.0f + spacing;
+    const float actions_w = ImGui::CalcTextSize("Measure").x + ImGui::CalcTextSize("Delete").x + ImGui::GetStyle().FramePadding.x * 4.0f + spacing;
     const float tool_w_old = ImGui::CalcTextSize("T255 *").x + 8.0f;
     const float tool_w     = std::max(ImGui::CalcTextSize("Tool").x, ImGui::CalcTextSize("T99*").x) + 2.0f;
     const float stretch_w  = std::max(60.0f, table_w - tool_w_old - actions_w - 5.0f * cell_pad - 6.0f);
-    const float len_w      = stretch_w * (1.2f / 4.1f);
+    const float len_w      = std::max({stretch_w * (1.2f / 4.1f), ImGui::CalcTextSize(imperial ? "Length (in)" : "Length (mm)").x + 2.0f,
+                                       ImGui::CalcTextSize("-12.3456").x + ImGui::GetStyle().FramePadding.x * 2.0f});
     const float dia_w      = stretch_w * (0.9f / 4.1f) + (tool_w_old - tool_w);
     if (ImGui::BeginTable("##ToolTable", 5, tflags)) {
         char len_hdr[32], dia_hdr[32];

@@ -1,0 +1,34 @@
+# Outputs
+keywords: outputs out1 out2 out3 out4 relay function assign spindle on direction flood mist coolant custom output vacuum clamp name turn on turn off test not connected lua
+
+The board has four outputs for relays. Here you choose what each one switches.
+
+image: io_outputs.png
+@ 91,107,134,23 | left top 4 | Function | What switches the output. Click for the list.
+@ 335,104,79,29 | right top 4 | Test | Switches it by hand while the machine is idle.
+@ 18,204,63,27 | left | State | Orange: the output is on.
+@ 335,203,79,29 | right | Turn off | Here OUT4 was switched on.
+@ 86,238,241,29 | right | Name | Only for a custom output. Also shown in the strip.
+@ 13,272,185,23 | left | Not connected | M7 does nothing: no output has this function.
+@ 92,531,229,69 | left top 4 | In use | On another output now. Choosing it swaps the two.
+@ 91,623,97,23 | right | Custom output | For your own device.
+
+## Functions in BreakoutMill
+
+= Spindle on | M3 and M4 on, M5 off
+= Spindle direction | On for M4, for spindles that can turn both ways
+= Flood coolant | M8 on, M9 off
+= Mist coolant | M7 on, M9 off
+= Custom output | Not used by G-code. Switch it in the strip at the bottom, with a macro button or in Lua: `cnc.set_output(4, true)`.
+
+BreakoutCut has **Torch enable** or **Laser enable**, a red-dot pointer, air assist and an exhaust fan instead.
+
+## Good to know
+
+- The functions can only be changed while the machine stands still. All outputs switch off when you do it.
+- At an E-stop all outputs go off. For this reason an output cannot be inverted.
+- On GRBL-family boards the outputs are fixed by the board.
+
+warning: **Turn on** starts the connected device at once, for example the spindle.
+
+see: io/inputs, start/strip, program/mcodes

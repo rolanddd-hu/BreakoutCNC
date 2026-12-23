@@ -1,0 +1,35 @@
+# Torch Height Control (THC)
+keywords: thc torch height control arc ok up down anti dive corner lock pierce delay z speed min max limits inputs pins arc voltage
+
+While cutting, a THC box measures the arc voltage and tells the application: up, down, or fine. Z then follows a warped sheet.
+
+image: cut_thc.png
+@ 18,39,230,29 | left top 4 | THC on | Z follows the signals of the box.
+@ 252,39,108,29 | right top 4 | Wait for the arc | Moves only while the arc burns. Needs THC on.
+@ 23,82,49,21 | left | Arc OK | Green: the arc burns.
+@ 255,81,84,23 | right | Correction | How far Z is now from the program.
+@ 23,106,362,19 | left | Test buttons | Only in the simulator.
+@ 18,199,269,29 | right | Speed | How fast Z corrects.
+@ 18,234,284,29 | left | Start later | Time after the torch start without correction.
+@ 18,269,291,29 | right | Corner lock | No correction below this % of the cutting speed.
+@ 18,304,247,64 | left | Largest correction | Down and up, from the programmed height.
+@ 18,429,250,99 | right top 4 | Inputs | Where the three signals are connected.
+@ 266,429,106,99 | right | Active low | Ticked: active when the input is off.
+
+## Why a corner lock?
+
+In a corner the torch slows down. The voltage rises, and the box says **down** although the height is right. The torch would dive into the sheet. With 80 % the height stays fixed as soon as the machine moves slower than 80 % of the programmed speed.
+
+## Wait Arc OK
+
+The machine starts to move when the arc has burned through to the sheet. When the arc goes out during the cut, the machine stops and waits. There is no time limit: press **FEED HOLD** or **STOP / REWIND** when the arc does not come back.
+
+## First setting
+
++ Test the inputs in the strip at the bottom: **Arc OK**, **THC up**, **THC down**.
++ Begin with 3 to 5 mm/s and a small largest correction, for example -5 and +10 mm.
++ Cut a long straight line. Z shakes: lower the speed. Z follows too slowly: raise it.
+
+note: The voltage is set on the THC box, not here.
+
+see: cut/thc_board, cut/ihs, cut/torch, io/inputs

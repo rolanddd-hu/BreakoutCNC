@@ -122,9 +122,16 @@ struct ThcConfig {
 // Mill & Plasma Touch Probe Configuration (G31)
 // ============================================================================
 struct ProbeConfig {
+    static constexpr double kMaxFloatingHeadTravelMm = 25.0;
+    static constexpr double kMinTouchOffSearchMm = 2.0, kMaxTouchOffSearchMm = 60.0;
+    static constexpr double kMinPierceHeightMm = 0.2; // Touch-off before each pierce: Z 0 is the sheet surface
+
     uint8_t probe_pin            = 5;     // Default IN5 (0 = disabled, 1..12 = IN1..IN12)
     bool    probe_invert         = false;
     double  plate_thickness_mm   = 15.0;  // Z Touch-Plate / Tool-Setter height (mm)
+    double  floating_head_travel_mm = 0.0; // Plasma floating head: Z travel from tip contact until the switch trips (0 = ohmic)
+    bool    touch_off_before_pierce = false; // Plasma: find the sheet with the probe input each time before the torch fires
+    double  touch_off_search_mm  = 10.0;  // ...and how much lower than expected the sheet may be
     double  tool_diameter_mm     = 6.0;   // Probe tip / endmill diameter for XY edge compensation
     double  fast_feed_mm_min     = 300.0; // Approach feedrate (mm/min)
     double  slow_feed_mm_min     = 80.0;  // Fine latch feedrate (mm/min)
@@ -218,6 +225,14 @@ struct AxisConfig {
     bool    limit_plus_invert   = false;
     bool    limit_minus_invert  = false;
     bool    home_invert         = false;
+    // End stop check: the pin and polarity the switch worked with (switchCode), 0 = not checked. Homing is locked while
+    // a configured switch has no matching check, so a changed pin or polarity must be checked again.
+    uint8_t home_checked        = 0;
+    uint8_t limit_minus_checked = 0;
+    uint8_t limit_plus_checked  = 0;
+    static constexpr uint8_t switchCode(uint8_t pin, bool invert) noexcept {
+        return pin == 0 ? uint8_t{0} : static_cast<uint8_t>(pin | (invert ? 0x80 : 0));
+    }
 
     // Software Travel Limits (checked after homing or when enabled)
     bool    soft_limits_enabled = false;
@@ -337,6 +352,12 @@ struct MachineConfig {
     uint8_t          pulse_rate_khz    = 100;   // 25, 50 or 100 kHz, the choices of the RNR Mach3 plugin
     uint8_t          slice_interval_ms = 4;     // Default 4ms per motion slice
     GantrySlave      gantry_slave      = GantrySlave::None; // Dual-motor axis: A motor follows X, Y or Z
+    uint64_t         switch_check_revision = 0; // Not saved: a stale copy of the settings must not undo a check
+    // Homing the master axis squares the gantry: each motor stops at its own home switch (master and A home pins)
+    bool             gantry_square        = false;
+    double           gantry_square_max_mm = 5.0; // How far one motor may move alone before homing is given up
+    static constexpr double kMinGantrySquareMm = 0.5;
+    static constexpr double kMaxGantrySquareMm = 50.0;
     bool             limit_override    = false; // Allow jogging off an active end-stop switch (buf[2]=0x40)
     uint8_t          estop_pin           = 0;     // 0 = disabled by default, 1..12 = IN1..IN12
     bool             estop_invert        = false;
@@ -402,14 +423,25 @@ struct MachineConfig {
         return 100;
     }
 
-    // Axis index (0 = X, 1 = Y, 2 = Z) the A motor copies step-for-step, or -1 when A is an independent axis
+    // Axis index (0 = X, 1 = Y, 2 = Z) the A motor copies step-for-step, or -1 when A is an independent axis.
+    // The setting belongs to the RNR board: GRBL-family boards gang motors in their firmware, their A is a real axis.
     int gantryMasterAxis() const noexcept {
+        if (board_id != board::kRnrBoardId) return -1;
         switch (gantry_slave) {
             case GantrySlave::AFollowsX: return 0;
             case GantrySlave::AFollowsY: return 1;
             case GantrySlave::AFollowsZ: return 2;
             default:                     return -1;
         }
+    }
+
+    // Homing this axis squares the gantry
+    bool squaresOnHoming(int axis) const noexcept { return gantry_square && axis >= 0 && gantryMasterAxis() == axis; }
+    // Squaring needs a home switch for each motor, on inputs of their own
+    bool gantrySquareSwitchesSet() const noexcept {
+        const int m = gantryMasterAxis();
+        return m >= 0 && axes[static_cast<size_t>(m)].home_pin != 0 && axes[3].home_pin != 0 &&
+               axes[static_cast<size_t>(m)].home_pin != axes[3].home_pin;
     }
 
     bool operator==(const MachineConfig&) const = default;

@@ -32,6 +32,14 @@ struct ResumePoint {
     bool   in_place    = false; // Continue the interrupted segment from where the tool is
     bool   has_segment = false; // `segment` is set (else the controller's active segment)
     size_t segment     = 0;
+    bool   after_stop  = false; // Continues after M0 / M1, not in the middle of a cut
+};
+
+// How a job gets to its first segment (MachineController::buildJobPrefixLocked)
+enum class JobStartMode : uint8_t {
+    Approach,      // From anywhere: lift, travel, descend
+    InPlace,       // The tool is on the path: continue from here
+    AfterTouchOff, // The torch has just found the sheet at the pierce point: up to the pierce height, then fire
 };
 
 class IMotionBackend {
@@ -86,7 +94,7 @@ public:
                                 const std::array<double, 4>& end_work, double feed_mm_min) = 0;
 
     // ---- Jobs ----
-    virtual bool startJob(size_t start_seg, bool resume_in_place) = 0;
+    virtual bool startJob(size_t start_seg, JobStartMode mode) = 0;
     virtual bool resumeHeldJob() = 0;           // Cycle Start in a hold that continues the motion already planned
     virtual void pauseJob() = 0;
     virtual bool controlledStop() = 0;          // true: decelerating / stopping, the stop completes later

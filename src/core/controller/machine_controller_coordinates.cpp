@@ -13,7 +13,43 @@ void MachineController::setMachinePositionLocked(const std::array<double, 4>& ma
     for (size_t a = 0; a < 4; ++a) {
         telemetry_.work_pos_mm[a] = telemetry_.machine_pos_mm[a] - telemetry_.work_offset_mm[a];
     }
+    syncSlavedAxisLocked();
     slice_->positionRedefinedLocked();
+}
+
+void MachineController::syncSlavedAxisLocked() {
+    const int master = config_.gantryMasterAxis();
+    if (master < 0) return;
+    const size_t m = static_cast<size_t>(master);
+    telemetry_.machine_pos_mm[3]  = telemetry_.machine_pos_mm[m];
+    telemetry_.work_offset_mm[3]  = telemetry_.work_offset_mm[m];
+    telemetry_.work_pos_mm[3]     = telemetry_.work_pos_mm[m];
+    telemetry_.axis_vel_mm_min[3] = telemetry_.axis_vel_mm_min[m];
+    telemetry_.axis_homed[3]      = telemetry_.axis_homed[m];
+}
+
+void MachineController::syncSlavedOffsetsLocked() {
+    const int master = config_.gantryMasterAxis();
+    if (master < 0) return;
+    bool changed = false;
+    for (auto& wcs : telemetry_.workspace_offsets_mm) {
+        if (wcs[3] != wcs[static_cast<size_t>(master)]) {
+            wcs[3]  = wcs[static_cast<size_t>(master)];
+            changed = true;
+        }
+    }
+    if (changed) {
+        config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
+        bumpWorkspaceRevisionLocked();
+    }
+}
+
+bool MachineController::refuseSlavedAxisLocked(size_t axis, const char* what) {
+    const int master = config_.gantryMasterAxis();
+    if (axis != 3 || master < 0) return false;
+    telemetry_.active_fault_message = std::string(what) + ": A follows " + kAxisNames[master] +
+                                      " (Dual-Motor Gantry), use " + kAxisNames[master] + " instead";
+    return true;
 }
 
 std::array<double, 4> MachineController::workToMachineLocked(const std::array<double, 4>& work) const {
@@ -32,11 +68,13 @@ double MachineController::activeTloLocked() const noexcept {
 }
 
 void MachineController::refreshWorkFrameLocked() {
+    syncSlavedOffsetsLocked();
     telemetry_.work_offset_mm = telemetry_.workspace_offsets_mm[std::min<uint8_t>(telemetry_.active_workspace, 5)];
     telemetry_.work_offset_mm[2] += activeTloLocked();
     for (size_t a = 0; a < 4; ++a) {
         telemetry_.work_pos_mm[a] = telemetry_.machine_pos_mm[a] - telemetry_.work_offset_mm[a];
     }
+    syncSlavedAxisLocked();
 }
 
 double MachineController::wcsOffsetForLocked(size_t axis, double work_value) const {
@@ -85,6 +123,11 @@ void MachineController::zeroWorkAxis(core::Axis axis) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (jobActiveLocked(false)) {
         telemetry_.active_fault_message = "Cannot zero an axis while a job is active";
+        return;
+    }
+    // The slave is zeroed with its master. A script that zeroes both gets no message: A already reads zero.
+    if (idx == 3 && config_.gantryMasterAxis() >= 0) {
+        if (std::abs(telemetry_.work_pos_mm[3]) > 1e-6) refuseSlavedAxisLocked(idx, "Cannot zero A");
         return;
     }
     setActiveWcsAxisLocked(idx, wcsOffsetForLocked(idx, 0.0));
@@ -187,6 +230,10 @@ void MachineController::setWorkPosition(core::Axis axis, double value_mm) {
         telemetry_.active_fault_message = "Cannot set work position while a job is active";
         return;
     }
+    if (idx == 3 && config_.gantryMasterAxis() >= 0) {
+        if (std::abs(telemetry_.work_pos_mm[3] - value_mm) > 1e-6) refuseSlavedAxisLocked(idx, "Cannot set the A position");
+        return;
+    }
     setActiveWcsAxisLocked(idx, wcsOffsetForLocked(idx, value_mm));
     if (idx == 2) telemetry_.thc_z_offset_mm = 0.0;
 }
@@ -266,6 +313,7 @@ bool MachineController::withinSoftLimitsLocked(const std::array<double, 4>& mach
     if (!motionLocked().appSoftLimits()) return true;
     for (size_t a = 0; a < 4; ++a) {
         const auto& ax = config_.axes[a];
+        if (a == 3 && config_.gantryMasterAxis() >= 0) continue; // The master's limits protect the gantry
         // Soft limits are only meaningful relative to a homed machine coordinate system
         if (!ax.soft_limits_enabled || !telemetry_.axis_homed[a]) continue;
         if (machine_pt[a] < ax.soft_limit_min_mm - 1e-6 || machine_pt[a] > ax.soft_limit_max_mm + 1e-6) {
