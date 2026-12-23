@@ -642,7 +642,7 @@ void FirmwarePlannedPath::onWelcome(const std::string& text, Clock::time_point n
         // It has been answered: half a second later (a second press of E-stop) a welcome line is a restart again.
         // A reset sent meanwhile by another thread keeps its own time.
         own_reset_until_ = {};
-        last_reset_ns_.compare_exchange_strong(reset_ns, std::min(reset_ns, now_ns - 2'500'000'000LL));
+        last_reset_ns_.compare_exchange_strong(reset_ns, std::min<int64_t>(reset_ns, now_ns - 2'500'000'000LL));
         return;
     }
     if (phase_ != Phase::Ready) {
