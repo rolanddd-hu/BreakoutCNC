@@ -300,6 +300,7 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
 - The settings file has a `board = ...` key and one `[Board.<id>]` section per board. Files from 0.4 load unchanged and
   select the RNR board.
 - The Huanyang VFD uses the new shared serial port code (same behaviour).
+- The README and the user guide show the 0.5 user interface.
 
 ## 0.4
 
