@@ -61,6 +61,16 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build -C Release --output-on-failure
 
+      # The log of a run can only be read when signed in to GitHub: the failed checks also go into the summary of the run
+      - name: Show the failed checks
+        if: failure()
+        shell: bash
+        run: |
+          log=build/Testing/Temporary/LastTest.log
+          [ -f "$log" ] || exit 0
+          text=$(grep -aE "FAILED|Assertion|held the test up|longest wait|ERROR: AddressSanitizer|runtime error" "$log" | tr -d '\r' | cut -c1-240 | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' || true)
+          echo "::error title=Failed checks (${{ matrix.name }})::${text:-none found in the test log}"
+
       # Start both GUI apps (simulator, no USB access), run the demo job for ~4 s and exit: catches startup
       # crashes and OpenGL / window problems the unit tests cannot see. Linux only: Windows runners have no
       # OpenGL 3.3, and the macOS runners are VMs without a hardware OpenGL renderer, which GLFW requires on macOS
@@ -113,3 +123,13 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: ctest --test-dir build -C RelWithDebInfo --output-on-failure
+
+      # The log of a run can only be read when signed in to GitHub: the failed checks also go into the summary of the run
+      - name: Show the failed checks
+        if: failure()
+        shell: bash
+        run: |
+          log=build/Testing/Temporary/LastTest.log
+          [ -f "$log" ] || exit 0
+          text=$(grep -aE "FAILED|Assertion|held the test up|longest wait|ERROR: AddressSanitizer|runtime error" "$log" | tr -d '\r' | cut -c1-240 | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' || true)
+          echo "::error title=Failed checks (Linux, ASan + UBSan)::${text:-none found in the test log}"

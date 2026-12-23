@@ -195,7 +195,7 @@ void MachineController::nextSwitchLocked() {
         if (switchCheckedLocked(list[i])) continue;
         switch_check_.current = list[i];
         switch_check_.phase = SwitchCheckPhase::WaitReleased;
-        switch_check_.since = Clock::now();
+        switch_check_.since = {};
         switch_check_.notice.clear();
         return;
     }
@@ -232,18 +232,26 @@ void MachineController::tickSwitchCheckLocked() {
     if (sc.current.letter != 0) {
         inputs = 0;
         if (fw_) {
+            // The board reports its inputs a few times a second only: the same report twice is one reading
+            if (fw_->feedback().reports == sc.report) return;
+            sc.report = fw_->feedback().reports;
             for (char ch : fw_->feedback().pins) if (ch >= 'A' && ch <= 'Z') inputs |= 1u << (ch - 'A');
         }
         target = 1u << (sc.current.letter - 'A');
         on = (inputs & target) != 0;
     }
+    // True once every reading has been `state` for at least `time`. That counts from the first such reading: counted from
+    // the last other one, a single reading (noise) would be enough after a tick that came late
     const auto now = Clock::now();
+    auto lasted = [&](bool state, std::chrono::milliseconds time) {
+        if (!state) sc.since = {};
+        else if (sc.since == Clock::time_point{}) sc.since = now;
+        return state && now - sc.since >= time;
+    };
     switch (sc.phase) {
         case SwitchCheckPhase::WaitReleased:
         case SwitchCheckPhase::WaitFreed:
-            if (on) {
-                sc.since = now;
-            } else if (now - sc.since >= kReleasedFor) {
+            if (lasted(!on, kReleasedFor)) {
                 if (sc.phase == SwitchCheckPhase::WaitFreed) {
                     setSwitchCheckedLocked(sc.current, true);
                     nextSwitchLocked();
@@ -251,7 +259,7 @@ void MachineController::tickSwitchCheckLocked() {
                 }
                 sc.baseline = inputs;
                 sc.phase = SwitchCheckPhase::WaitPressed;
-                sc.since = now;
+                sc.since = {};
             }
             break;
         case SwitchCheckPhase::WaitPressed: {
@@ -265,12 +273,10 @@ void MachineController::tickSwitchCheckLocked() {
                 }
                 sc.notice = names + (on ? " reacted together with " : " reacted, not ") + switchInput(sc.current) +
                             ". Check the wiring and the pin settings, or press the right switch.";
-                sc.since = now;
-            } else if (!on) {
-                sc.since = now;
-            } else if (now - sc.since >= kPressedFor) {
+                sc.since = {};
+            } else if (lasted(on, kPressedFor)) {
                 sc.phase = SwitchCheckPhase::WaitFreed;
-                sc.since = now;
+                sc.since = {};
                 sc.notice.clear();
             }
             break;

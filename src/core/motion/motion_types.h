@@ -31,6 +31,7 @@ struct PathFeedback {
     double      feed_mm_min = 0.0;
     double      spindle_rpm = 0.0;
     std::string pins;                       // Active input letters (Pn:)
+    uint64_t    reports = 0;                // Status reports received so far: the inputs are as old as the last one
     uint64_t    inputs_mask = 0;            // Bit n = BoardCapabilities::io[n] active
     bool        probe_active = false;
     bool        door_open = false;

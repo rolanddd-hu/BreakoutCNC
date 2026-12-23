@@ -734,6 +734,7 @@ void FirmwarePlannedPath::onStatus(const board::grbl::StatusReport& s, Clock::ti
         fb_.mist_on = acc.find('M') != std::string::npos;
     }
     fb_.pins = s.has_pins ? s.pins : std::string();
+    ++fb_.reports;
     if (io_cache_rev_ != caps_revision_) {
         io_cache_ = capabilities().io;
         io_cache_rev_ = caps_revision_;

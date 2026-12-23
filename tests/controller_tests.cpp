@@ -892,11 +892,11 @@ void test31() {
 
         // Probe refuses to start while the probe input is already active
         controller.setSimulatedInputPin(cfg.probe.probe_pin, true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        assert(waitUntil([&] { return controller.getTelemetry().probe_contact_active; }));
         controller.probeRaw(rnr::core::Axis::Z, -5.0, 100.0);
         assert(controller.getTelemetry().state == rnr::core::ControllerState::Idle);
         controller.setSimulatedInputPin(cfg.probe.probe_pin, false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        assert(waitUntil([&] { return !controller.getTelemetry().probe_contact_active; }));
 
         controller.probeHoleCenterXY(20.0);
         for (int i = 0; i < 2000 && controller.getTelemetry().state != rnr::core::ControllerState::Idle; ++i) {

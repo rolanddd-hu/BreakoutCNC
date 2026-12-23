@@ -2,6 +2,7 @@
 #include "core/board/board_types.h"
 #include "core/board/board_capabilities.h"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -54,6 +55,7 @@ struct BoardStatus {
     std::array<int32_t, 4> latched_steps{}; // Position captured on probe contact / home switch
     uint16_t inputs_bitmask  = 0;     // Bit n = IN(n+1), raw electrical state
     uint16_t tick_counter    = 0;     // Board timer, for diagnostics
+    std::chrono::steady_clock::time_point asked_at{}; // When the core began to read it: it may be as old as that (set by the core)
 };
 
 class IBoardDriver {

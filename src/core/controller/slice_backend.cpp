@@ -33,7 +33,9 @@ void SliceBackend::processBoardReportLocked(bool got_report, const board::BoardS
     const auto now = Clock::now();
     if (got_report) {
         board_report_seen_   = true;
-        last_report_time_    = now;
+        // Not the present time: the computer may have stopped this thread since. A probe move armed with a report from
+        // before the board had come to rest started from a wrong position
+        last_report_time_    = rep.asked_at;
         mc_.telemetry_.last_ack_seq = rep.ack_seq;
         mc_.telemetry_.tick_counter = rep.tick_counter;
         mc_.hw_inputs_bitmask_   = rep.inputs_bitmask;

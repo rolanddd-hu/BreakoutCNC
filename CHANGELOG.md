@@ -99,6 +99,9 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
   application: the readout ran on to the end of the search. Most likely on bare metal, with **PROBE ON TOP OF WORKPIECE**.
   The application now sees that the board has stopped and takes over its position. When the board stops without any sign of
   a contact, no zero is set and a message says so.
+- **RNR board, probing on a busy computer:** when Windows held the application up for about 0.1 s just before a probe move
+  started, the move began from an outdated position report. The machine position, and with it the measured point, could be off
+  by the way the head covers in that time (up to about 0.5 mm in the tests).
 - RNR board: a probe move that touched nothing left the probe armed, and a contact at the very end of the search was missed.
 - **Outside corners** (*Probing*): the routine now drives around the corner. Before, it searched for the second edge from the
   same side of the workpiece and could not find it. Start beside the workpiece, at most **XY Clearance** from the corner.
