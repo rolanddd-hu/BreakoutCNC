@@ -1,0 +1,25 @@
+# Check the import
+keywords: mach3 report safety notes converted need attention apply start machine test settings only profile table
+
+After the file is loaded, the window shows every value: what Mach3 had and what BreakoutCNC will use.
+
+image: mach3_report.png
+@ 14,256,913,75 | left | Safety notes | Read them first. They need your attention.
+@ 9,339,388,20 | right | Summary | How many values are fine or were changed.
+@ 14,362,239,25 | left | Shorter list | Only rows worth a look.
+@ 284,399,169,210 | left bottom 19 | Old value | From the Mach3 profile.
+@ 453,399,178,210 | right top 25 | New value | What will be used here.
+@ 631,399,295,210 | right | Notes | Why, and what to check.
+@ 14,673,246,29 | left | Apply and test | Continues with the test in 5 stages.
+@ 267,673,125,29 | left bottom 4 | Apply only | Without the test.
+@ 399,673,539,29 | right | Cancel | Keeps your present settings.
+
+## Good to know
+
+- Nothing changes before you press one of the two **Apply** buttons.
+- During the test you can still go back: **Cancel (Restore Previous Settings)** undoes the whole import.
+- Compare Steps per Unit with your notes, if you have any. A wrong value gives wrong sizes.
+
+warning: Do the machine test. Mach3 and BreakoutCNC do not treat every input in the same way, and an axis that runs the wrong way can damage the machine.
+
+see: mach3/import, mach3/stage1

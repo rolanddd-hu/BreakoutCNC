@@ -1,0 +1,30 @@
+# The main window
+keywords: overview main window screen layout panels areas where is what is parts start interface
+
+The window has three columns: the machine on the left, the program in the middle, the settings on the right. The picture shows BreakoutMill during a job.
+
+image: start_window.png
+@ 3,22,225,174 | left | Position | Where the tool is. Zero, home and probe.
+@ 3,202,225,210 | left | Jog | Move the axes by hand.
+@ 3,458,225,55 | left | Status, start, stop | The state of the machine, **CYCLE START** and **EMERGENCY STOP**.
+@ 3,517,954,20 | left | Outputs and inputs | Lit when they are on.
+@ 0,0,960,15 | left | Title bar | Layout, manual, theme and window buttons.
+@ 232,19,496,286 | right top 4 | Toolpath view | The program as a drawing.
+@ 732,19,225,240 | right | Settings | Sections you open with a click.
+@ 232,306,496,182 | right | Program | The G-code lines, the MDI line and the program check.
+@ 232,492,496,21 | right | Scripts & Macros | Your own buttons and Lua scripts.
+
+## Which application for which machine?
+
+= BreakoutMill | Mills and routers with X, Y, Z and an optional A axis.
+= BreakoutCut | Plasma cutters and laser cutters. **PLASMA** and **LASER** in the title bar switch between the two.
+
+Both look the same and share most pages of this manual. What is only in BreakoutCut has its own group, *BreakoutCut*.
+
+## Using this manual
+
+- `F1` or the **?** button in the title bar opens and closes it. It has its own window: you can move it, make it bigger and keep it open while you work.
+- Type a word into the search field at the top left, for example the name of a button or a setting.
+- The buttons at the end of a page lead to related pages.
+
+see: start/titlebar, start/first_setup, start/run_job, start/safety

@@ -1,0 +1,21 @@
+# Set a work offset
+keywords: set coordinate offsets g55 dialog machine coordinates mcs zero here current clear all save apply cancel type number
+
+**Set** on one of the cards opens this dialog. It changes only the offset named in the title.
+
+image: offsets_set.png
+@ 3,41,198,23 | left top 4 | Which one | The offset you change, here G55.
+@ 3,104,284,23 | right top 4 | Where the machine is | Present position, in machine coordinates.
+@ 121,186,244,128 | left top 4 | Offset | Distance from machine zero to work zero.
+@ 8,330,423,28 | right | Zero here | Copies the present position into the fields.
+@ 8,365,423,28 | left bottom 4 | Clear | All fields to zero.
+@ 8,422,208,32 | left bottom 5 | Save | Only now the change counts.
+@ 224,422,208,32 | right | Cancel | Keeps the old values.
+
+## Good to know
+
+- The machine does not move.
+- To shift the zero by a known distance, add it to the number: 10 mm to the right is 10 more in X.
+- For the active offset the zero buttons beside the position are quicker.
+
+see: offsets/cards, dro/position

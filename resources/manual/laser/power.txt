@@ -1,0 +1,33 @@
+# Laser Power
+keywords: laser power source type preset diode co2 glass rf fiber dynamic m4 ignore z override min striking max safe duty s value 1000 255 corner floor pwm
+
+The type of the laser, and how the S value of the program becomes power.
+
+image: laser_power.png
+@ 18,39,413,29 | left top 4 | Laser type | Sets fitting values. Click for the list.
+@ 18,80,327,29 | right top 4 | Dynamic power | Slower in a corner: less power.
+@ 18,115,283,29 | left | Fixed height | Z moves of the program are left out.
+@ 18,205,182,58 | left | Power now | In percent and as signal, 0 to 1000.
+@ 208,239,223,29 | right | Override | Changes the power during the program.
+@ 208,205,224,28 | right | Back to 100 % | 
+@ 18,293,265,29 | left | Lowest signal | Where the laser begins to light.
+@ 18,328,247,29 | right | Highest signal | 100 % power is never more than this.
+@ 18,363,249,29 | left | S for 100 % | What your CAM program writes: 1000 or 255.
+@ 18,398,275,29 | right | Least in corners | Dynamic power does not go below this.
+
+## What a type sets
+
+= Diode | Signal 0 to 100 %, framing with a weak beam, no chiller
+= CO2 Glass Tube | 10 to 85 %, framing with the red dot, chiller on IN2
+= RF CO2, Fiber | 0 to 100 %, framing with the red dot, chiller on IN2
+= Custom | Changes nothing
+
+note: The choice overwrites these values. Look at *Laser Interlocks* afterwards, because the chiller input changes too.
+
+## S values
+
+- `S0` switches the beam off. LightBurn and LaserGRBL use it between lines and for white pixels.
+- A program without any S cuts with full power.
+- S higher than the value for 100 %: the program check warns you.
+
+see: laser/framing, laser/interlocks, laser/job

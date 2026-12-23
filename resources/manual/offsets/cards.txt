@@ -1,0 +1,27 @@
+# Work Offsets
+keywords: work offsets workspace g54 g55 g56 g57 g58 g59 active coordinate system zero point fixture several workpieces set
+
+Six zero points that you can keep. Useful with several workpieces or a vise that stays on the table.
+
+image: offsets_cards.png
+@ 16,50,197,28 | left | Active offset | Blue. The zero buttons and new programs use it.
+@ 16,82,137,40 | left | Position | Where its zero is, in machine coordinates.
+@ 237,50,197,28 | right | Another offset | Click the name to make it active.
+@ 382,88,52,28 | right | Set | Type the numbers or take the present position.
+@ 12,140,430,177 | right | Not used yet | All zeros: the same place as machine zero.
+
+## Work with several offsets
+
++ Click **G54** and set the zero on the first workpiece with the zero buttons or the probe.
++ Click **G55** and do the same on the second one.
++ A program chooses the offset with `G54`, `G55` and so on. Without such a line it uses the active one.
+
+## Good to know
+
+- Machine coordinates are only right after homing. Home the machine at every start, then all six offsets are right again.
+- The offsets are saved.
+- On GRBL-family boards they are kept in the application too, not in the board.
+
+warning: Check which offset is active before **CYCLE START**. With the wrong one the tool drives to another place.
+
+see: offsets/set, dro/position, program/gcodes

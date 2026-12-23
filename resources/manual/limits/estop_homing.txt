@@ -1,0 +1,30 @@
+# E-stop, homing, program start
+keywords: e-stop pin input estop active low require homing g53 g28 g30 lift z before first rapid safe z program start machine coordinates
+
+Three cards with settings for a safe start.
+
+image: limits_estop_homing.png
+@ 18,45,299,29 | left | E-stop pin | The input of the button. 0: no button.
+@ 321,45,100,29 | right | Active low | Ticked: E-stop when the input is **off**.
+@ 18,135,248,29 | left | Require homing | Refuses machine coordinates before homing.
+@ 18,265,191,29 | right | Lift Z first | Z goes up before X and Y move.
+@ 18,300,224,29 | left | Safe Z | That height, from the work zero.
+
+## E-stop button
+
+- Use a button that **opens** when it is pressed (NC), and tick **Active Low**. A broken cable then stops the machine too.
+- Test it: press the button. The status must change to **E-STOP ACTIVE**.
+
+warning: The input only tells the application about the button. The button itself must cut the power of the drives and the spindle directly.
+
+## Require homing
+
+Leave it on when the machine has home switches. `G53`, `G28` and `G30` drive to positions of the machine. They are wrong as long as the machine was not homed.
+
+Without home switches turn it off. The machine then counts from the position saved when the application was closed.
+
+## Lift Z before the first rapid
+
+When a program begins with a rapid move in X or Y, the tool could drive through the workpiece or a clamp. With this setting Z goes up first, then X and Y move. When you start in the middle of a program this is always done.
+
+see: limits/endstops, limits/axis, start/safety, start/status

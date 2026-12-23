@@ -1,0 +1,35 @@
+# While a job runs
+keywords: running job progress active line pause feed hold resume continue stop override speed feed cycle start elapsed cutting
+
+The view and the list follow the job. This is what changes on the screen after **CYCLE START**.
+
+image: program_run.png
+@ 7,462,217,13 | left | Status | Blue: **CUTTING G-CODE**.
+@ 7,184,216,10 | left | Spindle | The real speed in %.
+@ 118,477,106,32 | left bottom 5 | Emergency stop | `Esc` does the same.
+@ 370,282,112,13 | right top 4 | Progress | Moves done, all moves, percent.
+@ 477,128,17,17 | right dot bottom 4 | Tool | Moves along the path.
+@ 295,310,55,17 | right bottom 4 | Feed hold | Pauses the job.
+@ 236,310,55,17 | left | Stop | Ends the job.
+@ 225,440,462,12 | right | Active line | The list scrolls with it.
+
+## Pause and continue
+
++ **FEED HOLD** stops the axes smoothly. No position is lost.
++ The status shows **FEED HOLD (PAUSED)**.
++ **CYCLE START** continues at the same point.
+
+note: Do not count on the spindle during a pause: depending on the board it can keep turning or stop. Keep your hands away from the tool in both cases.
+
+## Change the speed
+
+Open Settings, Spindle & Feed. The feed override and the spindle speed work while the job runs.
+
+## What is locked during a job
+
+- Choosing the next line, zero, home and jog
+- The tool table and the functions of the outputs
+
+A setting you change during a job is only used when the machine has stopped. A message tells you so.
+
+see: program/panel, program/toolchange, spindle/feed, start/status

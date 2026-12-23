@@ -1,0 +1,24 @@
+# Program check
+keywords: program check error errors warning warnings cannot run blocked cycle start problem unsupported g-code arc soft limit not homed red yellow dot message clear
+
+After loading, the application checks the whole program. What it finds is listed above the lines, before anything moves.
+
+image: program_check.png
+@ 10,50,167,21 | left | Result | Red: the program does not start. Yellow: it does.
+@ 11,94,190,20 | right | A problem | Click it to show its line.
+@ 7,189,885,20 | right | The line | Line 10, selected by that click.
+@ 880,152,17,15 | right dot | Dot | Marks a line with a problem. Hover over it to read the message.
+
+## Three kinds of messages
+
+= Program cannot run | Errors in the file: a code that is not supported, an arc that does not fit, a feed move without F. Correct the file.
+= Cycle Start is blocked | The program does not fit the machine **as it is now**: a move outside the soft limits, an axis that is not homed, a tool without a length. The message goes away by itself when you home, set another zero or measure the tool.
+= Program warnings | The program runs, but not exactly as written: for example a feed that is higher than the motors allow. The **X** at the right clears the warnings until the next load.
+
+## Frequent messages
+
+= Uses machine coordinates (G53 / G28) ... not homed | Press **HOME ALL**. On a machine without home switches turn off **Require homing** under Settings, Limits & Homing.
+= Feed move below Z0 while the spindle is off | The program has no M3. Start the spindle yourself or add M3 to the program.
+= Unsupported G-code | See *G-codes* for what is supported, and check the post-processor of your CAM program.
+
+see: program/panel, program/gcodes, limits/estop_homing

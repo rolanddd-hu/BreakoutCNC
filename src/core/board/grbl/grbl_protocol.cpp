@@ -29,6 +29,7 @@ uint8_t realtimeByte(Realtime c, bool top_bit) noexcept {
         case Realtime::SpindleStop:      return 0x9E;
         case Realtime::FloodToggle:      return 0xA0;
         case Realtime::MistToggle:       return 0xA1;
+        case Realtime::FullReport:       return 0x87;
     }
     return '?';
 }
@@ -151,7 +152,9 @@ void GrblProtocol::poll(std::vector<FirmwareMessage>& out) {
     for (const auto& l : lines) {
         FirmwareMessage m = parseLine(l);
         if (m.kind == MessageKind::Empty) continue;
+        if (l.rfind("[GC:", 0) == 0) recoverLostAcks(out);
         if (m.kind == MessageKind::Ack || m.kind == MessageKind::Nack) {
+            last_exchange_ = Clock::now();
             if (!pending_.empty()) {
                 m.ticket = pending_.front().ticket;
                 pending_bytes_ -= pending_.front().bytes;
@@ -165,6 +168,29 @@ void GrblProtocol::poll(std::vector<FirmwareMessage>& out) {
     }
 }
 
+void GrblProtocol::recoverLostAcks(std::vector<FirmwareMessage>& out) {
+    size_t at = 0;
+    while (at < pending_.size() && (!pending_[at].query || pending_[at].answered)) ++at;
+    if (at == pending_.size()) return;
+    pending_[at].answered = true;
+    if (at == 0) return;
+    log_->add(Dir::Info, std::to_string(at) + (at == 1 ? " answer" : " answers") +
+                             " of the board got lost on the connection: carrying on, the lines were carried out");
+    for (; at > 0; --at) {
+        FirmwareMessage ack;
+        ack.kind = MessageKind::Ack;
+        ack.ticket = pending_.front().ticket;
+        pending_bytes_ -= pending_.front().bytes;
+        pending_.pop_front();
+        out.push_back(std::move(ack));
+    }
+}
+
+bool GrblProtocol::queryPending() const {
+    for (const auto& p : pending_) if (p.query && !p.answered) return true;
+    return false;
+}
+
 GrblProtocol::Clock::time_point GrblProtocol::lastReceive() const {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     return last_receive_;
@@ -172,7 +198,7 @@ GrblProtocol::Clock::time_point GrblProtocol::lastReceive() const {
 
 bool GrblProtocol::canSend(size_t line_chars) const {
     // Leave one byte free: GRBL's serial buffer holds rx_buffer_bytes - 1 characters
-    return pending_bytes_ + line_chars + 1 <= rx_buffer_bytes_ - 1 || pending_.empty();
+    return pending_bytes_ + line_chars + 1 + kQueryBytes <= rx_buffer_bytes_ - 1 || pending_.empty();
 }
 
 uint32_t GrblProtocol::sendLine(const std::string& line) {
@@ -184,7 +210,8 @@ uint32_t GrblProtocol::sendLine(const std::string& line) {
     }
     const uint32_t ticket = next_ticket_++;
     if (next_ticket_ == 0) next_ticket_ = 1;
-    pending_.push_back({ticket, data.size()});
+    pending_.push_back({ticket, data.size(), line == "$G", false});
+    last_exchange_ = Clock::now();
     pending_bytes_ += data.size();
     log_->add(Dir::Sent, line);
     return ticket;
@@ -203,7 +230,7 @@ bool GrblProtocol::realtime(Realtime c, bool top_bit) {
         link_failed_ = true;
         return false;
     }
-    if (c != Realtime::StatusReport) {
+    if (c != Realtime::StatusReport && c != Realtime::FullReport) {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "<0x%02X>", b);
         log_->add(Dir::Sent, (b >= 0x20 && b < 0x7F) ? std::string(1, static_cast<char>(b)) : std::string(hex));

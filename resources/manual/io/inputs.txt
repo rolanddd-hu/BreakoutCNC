@@ -1,0 +1,31 @@
+# Inputs
+keywords: inputs in1 in12 switch home limit probe e-stop custom input name invert door sensor lua get_input_by_name state lamp
+
+Twelve inputs for switches and sensors. The list shows what each one is used for and whether it is active.
+
+image: io_inputs.png
+@ 18,105,112,27 | left | Used input | Its function is set in its own section.
+@ 18,237,98,27 | left | Active | Green: the signal is there now.
+@ 78,269,257,29 | right top 14 | Custom input | This free input got the name **Door**.
+@ 343,269,71,29 | right top 4 | Invert | Active when the input is off.
+@ 78,302,257,29 | left bottom 4 | Free input | Type a name to use it in scripts.
+@ 73,470,47,23 | right | E-stop | Set under *Limits & Homing*.
+
+## Where the functions are set
+
+= Home, limits, E-stop | *Limits & Homing*
+= Probe | *Probe Settings*, in BreakoutCut *Initial Height Sensing*
+= Arc OK, THC up, THC down | *Torch Height Control* in BreakoutCut
+= Chiller, door, laser fault | *Laser Interlocks* in BreakoutCut
+
+## Custom inputs
+
+A Lua script reads a named input with `cnc.get_input_by_name("Door")`. The answer is true or false. The application itself does nothing with it.
+
+## Test the wiring
+
+Press each switch by hand and watch its lamp here or in the strip at the bottom. A lamp that is on while nothing is pressed has the wrong polarity: change **Active Low** or **Invert** of this input.
+
+note: On GRBL-family boards the inputs are fixed. Their polarity is in the settings of the board, `$5` and `$6`.
+
+see: io/outputs, limits/endstops, limits/axis, probe/settings

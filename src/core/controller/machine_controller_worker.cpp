@@ -21,10 +21,14 @@ bool MachineController::estopInputActiveLocked() const noexcept {
 bool MachineController::anyLimitActiveLocked(std::string* desc) const {
     const bool homing = (telemetry_.state == ControllerState::Homing);
     const uint8_t homing_pin = homing ? config_.axes[static_cast<size_t>(slice_->homingAxis())].home_pin : 0;
+    // Squaring the gantry: the A motor's home switch is being looked for as well
+    const uint8_t square_pin = (homing && config_.squaresOnHoming(static_cast<int>(slice_->homingAxis())))
+                                   ? config_.axes[3].home_pin : 0;
+    auto ignored = [&](uint8_t pin) { return homing && (pin == homing_pin || pin == square_pin); };
     for (size_t a = 0; a < 4; ++a) {
         const auto& ax = config_.axes[a];
-        // During homing only the switch shared with the active axis' home input is ignored
-        if (ax.limit_plus_pin != 0 && !(homing && ax.limit_plus_pin == homing_pin) &&
+        // During homing only a switch shared with the active axis' home input (or inputs) is ignored
+        if (ax.limit_plus_pin != 0 && !ignored(ax.limit_plus_pin) &&
             evaluatePinStateLocked(ax.limit_plus_pin, ax.limit_plus_invert)) {
             if (desc) {
                 char buf[64];
@@ -33,7 +37,7 @@ bool MachineController::anyLimitActiveLocked(std::string* desc) const {
             }
             return true;
         }
-        if (ax.limit_minus_pin != 0 && !(homing && ax.limit_minus_pin == homing_pin) &&
+        if (ax.limit_minus_pin != 0 && !ignored(ax.limit_minus_pin) &&
             evaluatePinStateLocked(ax.limit_minus_pin, ax.limit_minus_invert)) {
             if (desc) {
                 char buf[64];
@@ -322,6 +326,7 @@ void MachineController::workerLoop() {
 
             boardLinkLocked().readBoard(got_any, rep, usb_open_now);
             evaluateInputsAndEndStopsLocked();
+            tickSwitchCheckLocked();
 
             if (has_pending_config_ && !motionActiveLocked() && telemetry_.state != ControllerState::PausedHold) {
                 has_pending_config_ = false;
@@ -333,12 +338,15 @@ void MachineController::workerLoop() {
 
             const bool gcode_running = (telemetry_.state == ControllerState::RunningGCode ||
                                         telemetry_.state == ControllerState::DwellPierce);
+            telemetry_.pierce_touch_off_active = pierceTouchOffActiveLocked();
+            if (telemetry_.pierce_touch_off_active) telemetry_.job_elapsed_seconds += kDtSec; // Part of the job
             updateSpindleLocked(gcode_running);
             updateContinuousJogLocked();
             motionLocked().tick(gcode_running);
 
             // Live 3D feed rate & commanded feed rate for the DRO feed box
             motionLocked().updateFeedTelemetry();
+            syncSlavedAxisLocked();
             double base_cmd_feed = 0.0;
             if (!program_->segments.empty()) {
                 const size_t seg_i = std::min(telemetry_.active_segment_index, program_->segments.size() - 1);

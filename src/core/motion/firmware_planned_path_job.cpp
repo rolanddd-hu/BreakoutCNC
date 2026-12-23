@@ -76,8 +76,13 @@ bool FirmwarePlannedPath::startJob(JobRequest job, std::string* error) {
     job_held_ = false;
     job_pos_ = fb_.machine_pos_mm;
     job_outputs_ = 0;
+    job_air_left_s_ = 0.0;
+    job_air_programmed_ = false;
+    job_pierce_ready_ = job_.pierce_ready;
+    job_torch_was_on_ = false;
     job_rpm_ = job_.rpm_at_start;
     job_laser_s_set_ = false;
+    job_laser_power_s_ = -1.0;
     job_vfd_on_ = job_.spindle_on_at_start;
     job_vfd_ccw_ = job_.spindle_ccw_at_start;
     job_vfd_rpm_ = job_.rpm_at_start;
@@ -120,10 +125,15 @@ void FirmwarePlannedPath::continueJob() {
 bool FirmwarePlannedPath::emitOutputsFor(const ToolpathSegment& s, std::vector<std::string>& lines, bool* sync_needed) {
     uint8_t mask = s.outputs_mask;
     if (job_.dry_run) mask &= ~OutputBit::OUT1_TorchOrSpindle;
+    job_air_programmed_ = (mask & OutputBit::OUT3_FloodCoolant) != 0;
     if (job_.laser) {
         // In laser mode the board switches the beam off during G0 by itself: switching it off and on around every
         // rapid would only add lines
-        if ((mask & OutputBit::OUT1_TorchOrSpindle) && job_.laser_air_assist) mask |= OutputBit::OUT3_FloodCoolant;
+        // Post-flow: M9 comes before the first move after the time is over. The head does not stand still for it, and at
+        // the next cut the air is still on
+        if (job_.laser_air_assist && ((mask & OutputBit::OUT1_TorchOrSpindle) || job_air_left_s_ > 0.0)) {
+            mask |= OutputBit::OUT3_FloodCoolant;
+        }
     }
     if (!job_.mill) mask &= ~OutputBit::OUT2_SpindleDir; // Red pointer: no such output on these boards
     // Laser: a programmed S0 is a real value (beam off). Mill: S0 keeps the operator's speed, as on the RNR board.
@@ -160,6 +170,16 @@ bool FirmwarePlannedPath::emitOutputsFor(const ToolpathSegment& s, std::vector<s
     }
     const bool was_on = (job_outputs_ & OutputBit::OUT1_TorchOrSpindle) != 0;
     const bool board_spindle = spindle_on && !job_.app_drives_spindle;
+    job_laser_power_s_ = (job_.laser && board_spindle) ? s_value : -1.0;
+    // The beam stays on and only its power changes: the S word goes on the next cutting move. On a line of its own it
+    // makes the board stop the motion first, which leaves a mark at every power change.
+    if (job_.laser && board_spindle && was_on && isMotion(s.type)) s_value = -1.0;
+    if (job_.laser && job_.laser_air_assist && job_.laser_air_preflow_s > 0.0 && board_spindle && !was_on &&
+        (job_outputs_ & OutputBit::OUT3_FloodCoolant) == 0) {
+        // Air first, then the beam
+        emitter_.outputs(false, false, -1.0, job_.laser_dynamic, true, (mask & OutputBit::OUT4_MistCoolant) != 0, lines);
+        emitter_.dwell(job_.laser_air_preflow_s, lines);
+    }
     emitter_.outputs(board_spindle, job_.laser ? job_.laser_dynamic : ccw, s_value, job_.laser_dynamic,
                      (mask & OutputBit::OUT3_FloodCoolant) != 0, (mask & OutputBit::OUT4_MistCoolant) != 0, lines);
     if (board_spindle && !was_on && job_.mill && job_.spinup_dwell_s > 0.01) {
@@ -173,6 +193,68 @@ bool FirmwarePlannedPath::emitOutputsFor(const ToolpathSegment& s, std::vector<s
     job_rpm_ = rpm;
     job_laser_s_set_ = job_laser_s_set_ || s.spindle_s_set;
     return true;
+}
+
+// Seconds the board needs for this move at the very least: speeding up is left out, and the feed override can double the
+// feed (0 = the board has not told its axis speeds)
+double FirmwarePlannedPath::shortestMoveTime(const std::array<double, 4>& from, const std::array<double, 4>& to,
+                                             double feed_mm_min) const {
+    if (!fw_.rates_read) return 0.0;
+    double t = 0.0, len2 = 0.0;
+    for (size_t a = 0; a < 4; ++a) {
+        const double d = std::abs(to[a] - from[a]);
+        len2 += d * d;
+        if (fw_.max_rate_mm_min[a] > 0.0) t = std::max(t, d / fw_.max_rate_mm_min[a] * 60.0);
+    }
+    if (feed_mm_min > 0.0) t = std::max(t, std::sqrt(len2) / (2.0 * feed_mm_min) * 60.0);
+    return t;
+}
+
+void FirmwarePlannedPath::countAirPostflow(const ToolpathSegment& s, double seconds) {
+    if (!job_.laser || !job_.laser_air_assist) return;
+    // The board switches the beam off during G0 by itself: such a move counts, also between M4 and M5
+    const bool beam = (job_outputs_ & OutputBit::OUT1_TorchOrSpindle) != 0 && s.type != SegmentType::RapidMove;
+    job_air_left_s_ = beam ? std::max(0.0, job_.laser_air_postflow_s) : std::max(0.0, job_air_left_s_ - seconds);
+}
+
+// The end of a program and its stops (M0 / M1, tool change). Spindle, torch or beam off; coolant off after M2 / M30, and the
+// air of auto air assist after the rest of its post-flow
+void FirmwarePlannedPath::queueJobEnd(bool program_end) {
+    job_finish_lines_.clear();
+    const bool end = program_end && job_.ends_with_program_end;
+    const bool air_off = job_.laser && job_.laser_air_assist && (job_outputs_ & OutputBit::OUT3_FloodCoolant) != 0 &&
+                         (end || !job_air_programmed_);
+    if (!air_off) {
+        job_finish_lines_.push_back(end ? "M5M9" : "M5");
+        return;
+    }
+    job_finish_lines_.push_back("M5");
+    std::vector<std::string> wait;
+    emitter_.dwell(job_air_left_s_, wait);
+    for (auto& l : wait) job_finish_lines_.push_back(l);
+    job_finish_lines_.push_back("M9");
+    // M9 also ends the mist, which stays on at a stop and after a program without M2 / M30
+    if (!end && (job_outputs_ & OutputBit::OUT4_MistCoolant) != 0 && emitter_.dialect().mist) job_finish_lines_.push_back("M7");
+    job_outputs_ &= static_cast<uint8_t>(~OutputBit::OUT3_FloodCoolant);
+}
+
+bool FirmwarePlannedPath::arcSweepKept(const gcode::ParseResult& prog, size_t first, size_t last, size_t u, size_t v,
+                                       const std::array<double, 2>& start_from_center,
+                                       const std::array<double, 2>& end_from_center) {
+    constexpr double kTwoPi = 6.283185307179586;
+    auto angle = [](double ax, double ay, double bx, double by) { return std::atan2(ax * by - ay * bx, ax * bx + ay * by); };
+    // What the program asks for: the sum over the chords
+    const auto& c = prog.arcs[prog.segments[first].arc_index].center_mm;
+    double wanted = 0.0;
+    for (size_t i = first; i <= last; ++i) {
+        const auto& s = prog.segments[i];
+        wanted += angle(s.start_xyza_mm[u] - c[u], s.start_xyza_mm[v] - c[v], s.end_xyza_mm[u] - c[u], s.end_xyza_mm[v] - c[v]);
+    }
+    // What GRBL makes of the rounded numbers: an end point on or behind the start is a (nearly) full circle
+    double sent = angle(start_from_center[0], start_from_center[1], end_from_center[0], end_from_center[1]);
+    if (wanted < 0.0 && sent >= -5e-7) sent -= kTwoPi;
+    if (wanted >= 0.0 && sent <= 5e-7) sent += kTwoPi;
+    return std::abs(sent - wanted) < 1.0;
 }
 
 bool FirmwarePlannedPath::produceJobLines() {
@@ -191,6 +273,18 @@ bool FirmwarePlannedPath::produceJobLines() {
         job_sync_segment_ = seg_index;
         ++job_cursor_;
         return false;
+    }
+    if (job_.touch_off_before_pierce && !job_.dry_run) {
+        const bool on = (seg.outputs_mask & OutputBit::OUT1_TorchOrSpindle) != 0;
+        if (job_torch_was_on_ && !on) job_pierce_ready_ = false;
+        job_torch_was_on_ = on;
+        if (on && !job_pierce_ready_) {
+            job_produce_blocked_ = true;
+            job_sync_kind_ = SyncKind::TouchOff;
+            job_sync_segment_ = seg_index;
+            job_sync_from_program_ = from_program;
+            return false;
+        }
     }
 
     std::vector<std::string> lines;
@@ -237,6 +331,7 @@ bool FirmwarePlannedPath::produceJobLines() {
         if (job_.plasma && seg.torch_active && job_.pierce_delay_override_s > 0.01f) secs = job_.pierce_delay_override_s;
         emitter_.dwell(secs, lines);
         for (auto& l : lines) job_lines_.push_back({l, false, {}});
+        countAirPostflow(seg, secs);
         ++job_cursor_;
         return true;
     }
@@ -245,7 +340,7 @@ bool FirmwarePlannedPath::produceJobLines() {
         return true;
     }
 
-    const double s_laser = -1.0;
+    const double s_laser = job_laser_power_s_; // Written only when it changed
     // Arc: a complete run of chords becomes one G2 / G3
     const auto& prog = *job_.program;
     if (seg.arc_index != kNoArc && from_program && job_.arcs_allowed && emitter_.dialect().arcs &&
@@ -273,21 +368,24 @@ bool FirmwarePlannedPath::produceJobLines() {
             const double r0 = std::hypot(su - cu, sv - cv);
             const double r1 = std::hypot(rnd(efw[u], 3) - cu, rnd(efw[v], 3) - cv);
             const double tol = std::max(emitter_.dialect().arc_radius_tolerance_mm, 0.0005 * r0);
-            if (std::abs(r0 - r1) <= tol && r0 > 0.001) {
+            if (std::abs(r0 - r1) <= tol && r0 > 0.001 &&
+                arcSweepKept(prog, pi, last, u, v, {su - cu, sv - cv}, {rnd(efw[u], 3) - cu, rnd(efw[v], 3) - cv})) {
                 emitter_.arc(arc.clockwise, arc.plane, efw, ijk, prog.segments[last].feed_mm_min, lines, s_laser);
                 // Chord vertices for the tracker; the arc bulges at most L^2 / (8 r) from a chord of length L
                 arc_points.clear();
                 arc_points.push_back(job_pos_);
-                double max_l2 = 0.0;
+                double max_l2 = 0.0, secs = 0.0;
                 for (size_t i = pi; i <= last; ++i) {
                     const auto p = (i == last) ? end : resolveSegment(prog.segments[i]);
                     double l2 = 0.0;
                     for (size_t a = 0; a < 4; ++a) l2 += (p[a] - arc_points.back()[a]) * (p[a] - arc_points.back()[a]);
                     max_l2 = std::max(max_l2, l2);
+                    secs += shortestMoveTime(arc_points.back(), p, prog.segments[i].feed_mm_min);
                     arc_points.push_back(p);
                 }
                 arc_sag = max_l2 / (8.0 * r0);
                 pushMotion(lines, end, last, prog.segments[last].gcode_line);
+                countAirPostflow(seg, secs);
                 job_pos_ = end;
                 job_cursor_ = jobSourceSize() - (prog.segments.size() - (last + 1));
                 return true;
@@ -303,9 +401,31 @@ bool FirmwarePlannedPath::produceJobLines() {
         emitter_.linear(fw, seg.feed_mm_min, lines, s_laser);
     }
     if (!lines.empty()) pushMotion(lines, target, seg_index, seg.gcode_line);
+    countAirPostflow(seg, shortestMoveTime(job_pos_, target, seg.type == SegmentType::RapidMove ? 0.0 : seg.feed_mm_min));
     job_pos_ = target;
     ++job_cursor_;
     return true;
+}
+
+void FirmwarePlannedPath::emitSyncPoint() {
+    PathEvent e;
+    e.kind = PathEvent::Kind::JobSyncPoint;
+    e.segment_index = job_sync_segment_;
+    e.position_mm = job_pos_;
+    e.from_program = job_sync_from_program_;
+    e.code = static_cast<int>(job_sync_kind_);
+    e.spindle_on = job_vfd_on_;
+    e.spindle_ccw = job_vfd_ccw_;
+    e.spindle_rpm = job_vfd_rpm_;
+    e.auto_air_off = job_.laser && job_.laser_air_assist && (job_outputs_ & OutputBit::OUT3_FloodCoolant) == 0;
+    emit(e);
+    if (job_sync_kind_ == SyncKind::SpindleChange) {
+        job_phase_ = JobPhase::SyncWait;
+    } else {
+        job_phase_ = JobPhase::Done;
+        fb_.job_active = false;
+        op_ = Op::None;
+    }
 }
 
 void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
@@ -358,6 +478,11 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
                     sent_moves_.push_back(front.move);
                 }
                 job_lines_.pop_front();
+                if (++job_lines_since_query_ >= kJobQueryLines && fw_.flavour != board::grbl::Flavour::GenericGrbl &&
+                    protocol_.canSendQuery()) {
+                    job_lines_since_query_ = 0;
+                    if (!protocol_.queryPending()) protocol_.sendQuery();
+                }
             }
             if (job_lines_.empty() && job_produce_blocked_) {
                 if (!protocol_.canSend(emitter_.dialect().wait_idle.size())) return;
@@ -378,27 +503,13 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
                 fb_.active_line = m.gcode_line;
                 fb_.segment_progress = 1.0f;
             }
-            if (job_phase_ == JobPhase::Draining) {
-                job_finish_lines_.clear();
-                job_finish_lines_.push_back(job_.ends_with_program_end ? "M5M9" : "M5");
+            if (job_phase_ == JobPhase::Draining || job_sync_kind_ == SyncKind::ToolChange ||
+                job_sync_kind_ == SyncKind::ProgramStop) {
+                queueJobEnd(job_phase_ == JobPhase::Draining);
                 job_phase_ = JobPhase::Finishing;
                 return;
             }
-            PathEvent e;
-            e.kind = PathEvent::Kind::JobSyncPoint;
-            e.segment_index = job_sync_segment_;
-            e.code = static_cast<int>(job_sync_kind_);
-            e.spindle_on = job_vfd_on_;
-            e.spindle_ccw = job_vfd_ccw_;
-            e.spindle_rpm = job_vfd_rpm_;
-            emit(e);
-            if (job_sync_kind_ == SyncKind::SpindleChange) {
-                job_phase_ = JobPhase::SyncWait;
-            } else {
-                job_phase_ = JobPhase::Done;
-                fb_.job_active = false;
-                op_ = Op::None;
-            }
+            emitSyncPoint();
             return;
         }
         case JobPhase::Finishing: {
@@ -406,6 +517,10 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
             if (!job_finish_lines_.empty()) {
                 protocol_.sendLine(job_finish_lines_.front());
                 job_finish_lines_.pop_front();
+                return;
+            }
+            if (job_sync_segment_ != SIZE_MAX) {
+                emitSyncPoint();
                 return;
             }
             job_phase_ = JobPhase::Done;
@@ -416,6 +531,7 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
             PathEvent e;
             e.kind = PathEvent::Kind::JobFinished;
             e.ok = true;
+            e.auto_air_off = job_.laser && job_.laser_air_assist && (job_outputs_ & OutputBit::OUT3_FloodCoolant) == 0;
             emit(e);
             return;
         }

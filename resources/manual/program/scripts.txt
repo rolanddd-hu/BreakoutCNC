@@ -1,0 +1,36 @@
+# Scripts & Macros
+keywords: scripts macros lua macro button tool touch warmup park laser offset hooks m6 script home script run script log console clear abort
+
+Small programs of your own, one click away. They are written in Lua and can move the machine, ask questions and read inputs.
+
+image: program_scripts.png
+@ 867,11,20,20 | right top 4 | Lua guide | Explains the language with examples.
+@ 7,49,372,29 | left | Macro buttons | A click runs the script. Right-click for more.
+@ 386,49,31,29 | right bottom 5 | New button | Adds a button of your own.
+@ 52,91,188,27 | right | Hooks | Scripts that replace a built-in action.
+@ 7,131,784,26 | left | Run a script | Runs a file once.
+@ 799,131,92,26 | right | Clear log | Empties the list below.
+@ 63,169,749,27 | left bottom 4 | Lua MDI | A single Lua command, sent with **Run**.
+@ 9,213,263,21 | right | Log | What the scripts report.
+
+## Right-click on a macro button
+
+= Edit Button... | Name, file and color
+= Button Color | Pick a color on the wheel. **Default Color** goes back to the theme's color.
+= Remove Button | Removes the button. The script file stays.
+= Add to control panel | Moves the button to the left column, under the jog pad.
+
+## Hooks
+
+= M6 script | Ticked: a tool change runs `scripts/mill/m6.lua`. Unticked: the machine only goes up and waits for you.
+= Home script | Ticked: **HOME ALL** runs `home_all.lua`. The **H** buttons always use the built-in homing.
+
+## While a script runs
+
+- A yellow bar at the top of the panel shows the name of the script and the button **ABORT SCRIPT**.
+- Only one script can run at a time.
+- `Esc` and **EMERGENCY STOP** also end the script.
+
+warning: A script can move the machine and switch the spindle. Read scripts from others before you run them, and try them in the simulator first.
+
+see: program/macro_button, program/lua_guide, program/toolchange

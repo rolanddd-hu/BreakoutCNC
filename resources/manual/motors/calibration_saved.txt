@@ -1,0 +1,23 @@
+# Calibrate Steps/mm: saved
+keywords: calibrate calibration wizard saved undo test again another axis home again zero again
+
+Step 5. The new value is stored and used from now on.
+
+image: motors_calibration_saved.png
+@ 7,68,333,23 | left | Result | The new value, and the one before.
+@ 12,163,399,36 | left | Test again | Repeats the test with the new value.
+@ 12,243,399,32 | left | Undo | Puts the old value back.
+@ 12,319,399,32 | left | Close | Ends the calibration.
+@ 7,91,392,40 | right | Home and zero again | Both were made with the old value and no longer fit.
+@ 12,205,399,32 | right | Move back | Returns to where the test started.
+@ 12,281,399,32 | right | Another axis | Starts again at step 1.
+
+## Before you run a program
+
++ Repeat the test once. The measured and the counted distance should now agree.
++ Home the machine.
++ Set the work zero again.
+
+note: With a dual-motor gantry the A motor gets the value of its master axis. FluidNC forgets the value when it restarts: also write it into the configuration file of the board.
+
+see: motors/calibration_setup, dro/position, motors/gantry

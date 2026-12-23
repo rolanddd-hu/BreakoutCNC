@@ -1,0 +1,37 @@
+# Test pulse and red dot
+keywords: test pulse fire focus duration power red dot pointer offset x y zero work coordinates out2
+
+Short pulses to find the focus, and a red pointer to aim.
+
+image: laser_pointer.png
+@ 18,39,262,29 | left top 4 | Duration | 10 to 500 thousandths of a second.
+@ 18,74,233,29 | right top 4 | Power | 1 to 50 %.
+@ 18,115,399,32 | left | Fire | One pulse. **The laser fires.**
+@ 18,208,399,30 | right | Pointer | Click: on. Click again: off.
+@ 18,244,74,64 | left | Offset | From the red dot to the laser beam.
+@ 18,314,399,28 | right | Zero at the dot | X 0 and Y 0 are where the dot is.
+
+## Find the focus
+
++ Put a piece of scrap under the head and close the lid.
++ Fire a pulse. Move Z by 1 mm and X by 5 mm, and fire again.
++ Repeat this a few times. The smallest dot is the focus.
+
+A pulse needs an idle machine and all *Laser Interlocks* fine.
+
+## Measure the offset of the red dot
+
++ Fire a pulse on scrap. Press **Zero X** and **Zero Y**.
++ Switch the pointer on and jog until the red dot is exactly on the burned mark.
++ Enter the readouts of X and Y as **Offset X** and **Offset Y**, with their signs.
+
+## Set the zero point with the red dot
+
++ Jog until the red dot is on the zero point of the material.
++ Press **Zero Work Coordinates to Red Dot**.
+
+The readouts of X and Y then show the two offsets, not 0: they belong to the laser beam, and the beam is beside the dot. **GO TO ZERO** brings the beam to the zero point.
+
+note: Measure the offset first. With both offsets at 0 the button does the same as **Zero X** and **Zero Y**.
+
+see: laser/framing, laser/interlocks, program/mdi

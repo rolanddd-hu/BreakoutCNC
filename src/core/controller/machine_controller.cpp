@@ -360,9 +360,26 @@ void MachineController::applyConfigLocked(const MachineConfig& cfg_in) {
         ++tt_revision;
     }
 
-    bool steps_changed = false;
+    // And for the end stop check: a stale copy must neither undo nor bring back a check
+    uint64_t sc_revision = config_.switch_check_revision;
+    if (cfg.switch_check_revision != sc_revision) {
+        for (size_t a = 0; a < 4; ++a) {
+            cfg.axes[a].home_checked        = config_.axes[a].home_checked;
+            cfg.axes[a].limit_minus_checked = config_.axes[a].limit_minus_checked;
+            cfg.axes[a].limit_plus_checked  = config_.axes[a].limit_plus_checked;
+        }
+        for (const auto& [id, profile] : config_.board_profiles) {
+            if (profile.has("switches_checked")) cfg.board_profiles[id].set("switches_checked", profile.get("switches_checked"));
+        }
+    }
+
+    bool steps_changed = cfg.gantryMasterAxis() != config_.gantryMasterAxis(); // A's position is redefined
     for (size_t a = 0; a < 4; ++a) {
-        if (cfg.axes[a].steps_per_mm != config_.axes[a].steps_per_mm) steps_changed = true;
+        if (cfg.axes[a].steps_per_mm == config_.axes[a].steps_per_mm) continue;
+        steps_changed = true;
+        // Machine zero is no longer where homing put it: the way back to the switch counts in the new scale. (A board
+        // that plans the motion has its own Steps/mm and homed state.)
+        if (!firmwareBoardSelectedLocked()) telemetry_.axis_homed[a] = false;
     }
 
     // Program diagnostics depend on the tool length mode (G43 warning): re-parse the loaded program
@@ -401,6 +418,7 @@ void MachineController::applyConfigLocked(const MachineConfig& cfg_in) {
     telemetry_.board_id = board_id_;
     config_.workspace_revision  = revision;
     config_.tool_table_revision = tt_revision;
+    config_.switch_check_revision = sc_revision;
     ++config_revision_;
 
     telemetry_.operation_mode       = cfg.operation_mode;

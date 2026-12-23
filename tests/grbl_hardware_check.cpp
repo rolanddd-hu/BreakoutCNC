@@ -185,7 +185,9 @@ int main(int argc, char** argv) {
     CHECK(b.idle());
     const double jogged = b.t().machine_pos_mm[1] - jog_from;
     std::printf("  continuous jog Y+: %.3f mm, stopped\n", jogged);
-    CHECK(jogged > 0.2 && jogged < 10.0);
+    double max_rate = 500.0;
+    for (const auto& i : b.c->getFirmwareSettings().items) if (i.id == "111" || i.id == "/axes/y/max_rate_mm_per_min") max_rate = std::max(max_rate, std::atof(i.value.c_str()));
+    CHECK(jogged > 0.2 && jogged < 5.0 + 0.5 * max_rate / 60.0); // 0.8 s at half the maximum speed, and the way to stop
     const double y_stopped = b.t().machine_pos_mm[1];
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     CHECK(near(b.t().machine_pos_mm[1], y_stopped, 0.001));

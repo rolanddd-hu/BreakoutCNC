@@ -1,0 +1,31 @@
+# GRBL-family board on USB
+keywords: grbl grblhal fluidnc serial usb com port baud 115200 dtr reset unlock $x alarm firmware ch340 connect reconnect
+
+For GRBL 1.1, grblHAL and FluidNC boards with a USB cable.
+
+image: connection_serial.png
+@ 82,66,195,29 | right top 4 | Connect by | USB cable, or network if the board has it.
+@ 46,102,287,28 | left top 4 | Port | The COM port of the board.
+@ 341,102,76,28 | right | Refresh | Looks for ports again.
+@ 76,138,137,28 | left top 4 | Baud rate | 115200 for nearly all boards.
+@ 8,174,269,29 | right | Reset (DTR) | On for Arduino boards, off for ESP32.
+@ 3,207,183,23 | left | Firmware | What has answered.
+@ 3,255,241,23 | right | Alarm | Orange: the board accepts no movement yet.
+@ 8,282,100,28 | left | Unlock | Clears the alarm without homing.
+@ 3,314,191,23 | right | State | Green: connected. Here to the test board.
+@ 8,341,280,28 | left | Connect, disconnect | **Connect** when there is no connection.
+
+## Connect for the first time
+
++ Choose the board, then **USB / serial** and the port. Not sure which port? Unplug the cable, press **Refresh** and see which one disappears.
++ Press **Connect**. The firmware and the settings of the board are read.
++ Press **RESET E-STOP**. It unlocks the board too, if needed.
+
+## Good to know
+
+- With **DTR** an Arduino board starts again at every connection. That is normal.
+- An ESP32 board can stay in its loader when DTR is on: then nothing answers. Turn it off.
+- If another firmware answers than the one you chose, a message tells you.
+- **Unlock** does not know where the axes are. When the position was lost, use **HOME ALL**.
+
+see: connection/network, connection/grbl_settings, connection/console, start/status

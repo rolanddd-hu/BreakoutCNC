@@ -12,7 +12,7 @@ class AppWindow;
 class ToolpathViewport;
 
 // ESC is the keyboard E-stop. While the machine moves (or a job is paused) it always stops it. At rest, ESC in an open
-// popup or a text field only closes / leaves it, as everywhere else in the UI.
+// popup, the user manual or a text field only closes / leaves it, as everywhere else in the UI.
 bool escapeTriggersEStop(const core::TelemetrySnapshot& telemetry);
 
 // A settings file that cannot be written (read-only folder): a small warning at the bottom of the window until it is

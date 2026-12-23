@@ -1,0 +1,26 @@
+# Calibrate Steps/mm: start
+keywords: calibrate calibration wizard steps per mm measure ruler caliper dial gauge accuracy wrong size distance test backlash play
+
+The calibration moves an axis by a set distance. You measure how far it really went, and the application works out the right Steps/mm.
+
+image: motors_calibration_setup.png
+@ 12,94,400,30 | left | Axis | The axis you want to calibrate.
+@ 12,212,400,30 | left | Test distance | Four usual distances to pick from.
+@ 12,283,74,29 | left | Speed | Slow is better for this test.
+@ 12,404,399,36 | left | Next | Goes to step 2. Nothing moves yet.
+@ 12,152,400,31 | right | Direction | Choose the side with enough free travel.
+@ 12,248,74,29 | right top 4 | Distance | Any other distance: type it here.
+@ 7,315,160,23 | right | Value now | The Steps/mm in use.
+@ 12,446,399,32 | right | Close | Ends the calibration without a change.
+
+## The five steps
+
++ **Axis and distance:** take the longest distance you can measure well.
++ **Take up the play:** the axis moves 2 mm in the test direction, so that play in the screw or belt is not measured.
++ **Measured move:** mark the position or set your gauge to zero, then start the move. **STOP** ends it at any time.
++ **Enter what you measured:** the new value is worked out.
++ **Saved:** test again to check the result.
+
+tip: Reading a ruler 0.5 mm wrong is an error of 5 % on 10 mm, but only 0.25 % on 200 mm. For short distances use a dial gauge.
+
+see: motors/calibration_result, motors/axis

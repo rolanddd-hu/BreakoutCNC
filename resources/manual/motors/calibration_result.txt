@@ -1,0 +1,21 @@
+# Calibrate Steps/mm: measure
+keywords: calibrate calibration wizard measured distance new steps per mm save repeat move back microstepping factor
+
+Step 4. The axis has moved the test distance. Measure how far it really went from your mark.
+
+image: motors_calibration_result.png
+@ 12,111,140,29 | left | Measured | Type the distance you measured.
+@ 12,198,399,36 | left | Save | Stores the new value.
+@ 12,278,399,32 | left | Move back | Returns to where the test started.
+@ 7,143,208,46 | right | Old and new value | With the change in percent. A small change is normal.
+@ 12,240,399,32 | right | Repeat the test | Makes the measured move again from here.
+@ 12,316,399,32 | right | Close | Ends the calibration. The old value stays.
+
+## Messages below the new value
+
+= The distance is right | There is nothing to change.
+= Off by a whole factor | The microstepping switches of the driver or the pitch of the screw are not what was assumed. Correct Steps/mm on the motor card, then calibrate again.
+= Off by about 25.4 | Millimetres and inches are mixed up. Check the number you entered.
+= Large correction | Measure again before saving. A motor that lost steps also gives a wrong value.
+
+see: motors/calibration_saved, motors/calibration_setup

@@ -1063,7 +1063,7 @@ std::string CameraStreamServer::buildTelemetryJson() const {
         nums, sizeof(nums),
         "\"state\":\"%s\",\"estop\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
         "\"unit\":\"%s\",\"progress\":%.1f,\"elapsed\":%.1f,\"spindle\":%s,\"segments\":%zu",
-        stateToString(t.state),
+        t.pierce_touch_off_active ? "TOUCH-OFF (IHS)" : stateToString(t.state),
         (t.state == ControllerState::EStop) ? "true" : "false",
         finite(t.work_pos_mm[0] * scale),
         finite(t.work_pos_mm[1] * scale),

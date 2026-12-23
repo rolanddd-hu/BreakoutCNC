@@ -1,0 +1,34 @@
+# Jog while a button is held
+keywords: jog jogging continuous hold move manually arrow keys keyboard shortcuts page up page down home end shift rapid ctrl speed stop
+
+In **CONTINUOUS HOLD** an axis moves as long as you hold its button or key, and slows down to a stop when you let go.
+
+image: dro_jog_continuous.png
+@ 27,30,190,34 | left | Continuous hold | Selected here: move while held.
+@ 27,71,380,29 | left | Jog speed | In % of the maximum speed of each axis.
+@ 27,114,70,200 | left | A axis | Turns the rotary axis. Only shown when A is an axis of its own.
+@ 4,376,438,42 | left | Keyboard | The jog keys, listed below.
+@ 217,30,190,34 | right | Step increment | Move a set distance with each press instead.
+@ 117,114,200,200 | right top | X and Y | Hold an arrow to move. The round knob is a joystick.
+@ 337,114,70,200 | right | Z axis | Up lifts the tool, down lowers it.
+@ 27,328,380,38 | right | Stop jog | Stops every jog movement.
+
+## Keys
+
+= `Left` `Right` | Move X
+= `Up` `Down` | Move Y
+= `Page Up` `Page Down` | Move Z up or down
+= `Home` `End` | Turn A, when it is an axis of its own
+= `Shift` + a jog key | Move at the maximum speed of the axis. You can press or release it during the movement.
+= `Ctrl` + a jog key | Move one step of the size set under **STEP INCREMENT**
+= `Esc` | Emergency stop
+
+## Good to know
+
+- Several axes can move at the same time with the keyboard.
+- The jog keys do nothing while you type in a field or while this manual is in front. Click the main window to use them again.
+- The maximum speeds are set under Settings, Motors. On GRBL-family boards they are in the board ($110 to $113).
+
+warning: Try a new machine with a low jog speed first, and keep a hand near the E-stop.
+
+see: dro/joystick, dro/jog_step, motors/axis

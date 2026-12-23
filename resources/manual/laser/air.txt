@@ -1,0 +1,23 @@
+# Air Assist and exhaust
+keywords: air assist auto pre flow post flow delay exhaust fan m8 m9 smoke compressor
+
+Air keeps flames and smoke away from the cut and the lens.
+
+image: laser_air.png
+@ 18,39,198,29 | left top 4 | Automatic | Air is on whenever the laser fires.
+@ 18,74,413,30 | right | By hand | Click: on. Click again: off.
+@ 18,110,273,29 | left | Before | The laser waits this long for the air.
+@ 18,145,280,29 | right | After | The air goes on this long.
+@ 18,235,413,30 | left | Exhaust fan | Click: on. Click again: off.
+
+## Good to know
+
+- **Auto** off: the program decides with `M8` and `M9`.
+- **Air Pre-Flow Delay** works with **Auto**: the program switches the air on, waits, and only then fires. While the air is still on from the last cut it does not wait again.
+- **Air Post-Flow Delay** works with **Auto**: the air stays on at least this long after a cut. The machine moves on meanwhile. At the end of a program and at `M0`, GRBL-type boards wait for the rest of the time; the RNR board does not wait.
+- During **FEED HOLD** in a cut the air stays on.
+- Without **Auto** write the wait into the program: `M8`, then `G4 P0.5`, then `M4`. The test pulse and framing do not wait.
+- Which output switches the air and the fan is set in *Inputs & Outputs*.
+- Switch the exhaust fan on before you start and leave it on for some minutes afterwards.
+
+see: laser/power, io/outputs

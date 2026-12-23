@@ -1,0 +1,35 @@
+# Remote view
+keywords: remote stream web browser phone tablet webcam http mjpeg server port fps listen on access code upload g-code url copy viewers monitoring e-stop network
+
+Shows a camera picture, the position and the state of the job in a web browser, for example on your phone.
+
+image: camera_remote.png
+@ 4,6,428,29 | left top 4 | State | **live**: the server runs.
+@ 18,86,399,29 | right | Camera | Any camera, not only the alignment camera.
+@ 18,127,314,29 | left | Switch on | Off by default.
+@ 18,168,74,29 | right top 4 | Port | Change it when it is in use.
+@ 18,203,259,29 | left | Pictures per second | Fewer need less of the network.
+@ 18,238,396,29 | right | Listen on | Who can reach it. Here only this PC.
+@ 18,273,219,29 | left | Access code | The page asks for it.
+@ 18,308,205,29 | right | Upload | Programs can be sent from the browser.
+@ 13,386,157,23 | left | Address | Type it into the browser.
+@ 173,389,77,17 | right | Copy | Copies the address.
+@ 13,409,368,23 | left | Viewers | At most four at the same time.
+
+## Watch the machine from your phone
+
++ Choose a camera and tick **Enable HTTP/MJPEG Remote Monitoring Server**.
++ Set **Listen on** to **All networks**, or to the network of your phone.
++ Enter an **Access code**.
++ Open the address in the browser of the phone. It must be in the same network.
+
+## Good to know
+
+- Windows may ask once whether the application may use the network: allow it for private networks.
+- After five wrong codes a device is locked for one minute.
+- Uploading is refused while a job runs or is paused.
+- The code is stored as plain text in the settings file. Do not use a password that you need elsewhere.
+
+warning: The E-stop button on the web page depends on the network. It is **not** a safety device. Never leave a cutting machine alone, and do not make the page reachable from the internet.
+
+see: camera/camera, start/safety

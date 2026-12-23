@@ -17,6 +17,7 @@ enum class OperationMode : uint8_t;
 namespace rnr::ui {
 
 class UiRemote;
+class ManualWindow;
 
 class AppWindow {
 public:
@@ -76,6 +77,8 @@ public:
     // Monospace fonts for the G-code list and the DRO
     static ImFont* getGCodeFont() noexcept { return s_gcode_font_; }
     static ImFont* getDroFont() noexcept { return s_dro_font_; }
+    // Regular weight for longer texts (user manual); null = use the UI font
+    static ImFont* getTextFont() noexcept { return s_text_font_; }
 
 private:
     void renderCustomTitleBar();
@@ -90,6 +93,7 @@ private:
 
     GLFWwindow* window_ = nullptr;
     std::shared_ptr<UiRemote> ui_remote_;
+    std::shared_ptr<ManualWindow> manual_; // F1
     std::function<bool()>     may_idle_;
     std::string title_;
     std::function<bool()> can_close_predicate_;
@@ -98,6 +102,7 @@ private:
     std::function<void(const std::string&)> on_file_dropped_;
     static ImFont* s_gcode_font_;
     static ImFont* s_dro_font_;
+    static ImFont* s_text_font_;
 
     // Layout mode (Full / Minimal) selector in title bar
     bool* minimal_layout_ptr_ = nullptr;

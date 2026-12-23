@@ -28,7 +28,7 @@ connecting.
 | Welcome line | `Grbl 1.1h ['$' for help]` | `GrblHAL 1.1f ['$' or '$HELP' for help]` | `Grbl 3.x [FluidNC v3.x.y ... '$' for help]` (configurable text) |
 | Sure detection | `[VER:1.1...]` and neither of the others | `[FIRMWARE:grblHAL]` in `$I`; `FW:grblHAL` in the full status report | `FluidNC` in the welcome line and in `[VER:...]` |
 | Buffer sizes | `[OPT:codes,blocks,rx]`, normally 15 or 16 blocks and 128 bytes | `[OPT:codes,blocks,rx,axes,tools]` | Not in `[OPT:]`; planner blocks from the config (default 16) |
-| Longest line | 80 characters | Longer (to confirm) | Longer (to confirm) |
+| Longest line | 79 characters | Longer (to confirm) | Longer (to confirm) |
 | Axes | 3 | 3 to 8, from `[AXS:n:letters]` | From the config |
 | Reset when the port opens | Yes on Arduino (DTR) | No on native USB | Possible on ESP32 (DTR / RTS) |
 | Real-time commands | ASCII `?` `!` `~`, `0x18`, `0x84`, `0x85`, `0x90`–`0x9D`, `0x9E`, `0xA0`, `0xA1` | The same, plus top-bit versions `0x80`–`0x82`, full report `0x87`, stop `0x19`, others | As GRBL 1.1, plus macro bytes |
@@ -551,7 +551,8 @@ itself if the PC stops sending.
 - **Inputs:** the velocity vector from the core (refreshed while the control is held, the existing dead-man), the
   axis accelerations from the firmware settings, and the machine position from status reports.
 - **Values:** speed `s`; direction `u`; acceleration along the path `a`; stopping distance `d = s² / (2a)`.
-- **Target lead:** `L = d + s × 0.10 s`. The lead is the distance sent in this jog minus the distance travelled
+- **Target lead:** `L = d + s × 0.20 s` (measured on grblHAL: with 0.10 s slow jogs ran at 55 to 95 % of their speed,
+  because the board takes about 0.1 s of motion out of its planner in advance). The lead is the distance sent in this jog minus the distance travelled
   (from `MPos`, extrapolated with the reported feed between reports).
 - **Feeding:** while the lead is below `L`, send `$J=G91G21X..Y..Z..F<s×60>` for a chunk of `s × 0.05 s` along
   `u`. Chunks are clipped to the machine envelope when the axes are homed.
@@ -634,12 +635,14 @@ The lists are cached per firmware version string. Without `ENUMS` the GRBL 1.1 l
 
 ### 11.3 FluidNC
 
-- **Read:** `$CD` dumps the active configuration as YAML; `$S` lists stored (non-YAML) settings. A small
+- **Read:** `$CD` dumps the active configuration as YAML, read while connecting because the `$100`-style settings are
+  read-only copies (error 162); `$S` lists stored (non-YAML) settings. A small
   indentation-based reader builds the tree; no YAML library is needed for this subset.
 - **Show:** a tree view (axes, motors, homing, spindles, control inputs, coolant, probe, user outputs, start).
 - **Edit:** leaf values with `$/path/to/key=value`, for example `$/axes/x/steps_per_mm=80`.
-- **Persist:** writing the running configuration back to the file (to confirm: `$CD=<file name>`).
-- **Restart:** many keys (pins, motor drivers) only apply after a restart; the panel says so and offers one.
+- **Persist:** `$CD=<file name>` writes the running configuration to a file on the board. Not offered by the app: it
+  replaces the user's own file, with its comments, by a generated one. The panel says that changes are lost at a restart.
+- **Pins** cannot be changed at runtime (the board says so and answers ok): only in the file, followed by a restart.
 - **Not in the first version:** uploading and downloading whole files. FluidNC's own web UI does that.
 
 ### 11.4 What the app copies for its own use
@@ -686,7 +689,7 @@ and the firmware's own soft limits remain the enforcing check.
 | Feed override range | 10–200 % | 10–200 % | 10–200 % |
 | `rapid_override`, `spindle_override` | yes | yes | yes |
 | `board_vfd` | no | with plugin | yes |
-| `estop_input` | no | yes | no (to confirm) |
+| `estop_input` | no | yes | yes (`Pn:E`, 4.1.1) |
 | `estop_keeps_position` | no | no | no |
 | `jog_while_held` | no | no | no |
 | Custom outputs | none | `aux_out_n` | `user_outputs` |
@@ -779,7 +782,8 @@ demand). Arcs (`G2` / `G3`, all three planes, helix) are traced along the arc.
 - **Real-time:** hold, resume, reset (with `ALARM:3` if moving), jog cancel, overrides, toggles.
 - **Commands:** `$$`, `$n=`, `$#`, `$G`, `$I`, `$H` (silent while "homing"), `$X`, `$J=`, `G4`, `G38.x` with a
   configurable contact point, `G10`, `G92`, `G43.1`.
-- **Faults on demand:** stop answering, restart (welcome line), raise an alarm, drop the link.
+- **Faults on demand:** stop answering, restart (welcome line), raise an alarm, drop the link, lose single "ok" answers
+  (`lose_ok_every`), start late (`start_ms`).
 
 ## 17. Work packages
 
@@ -897,15 +901,15 @@ flavours, and a CHANGELOG entry where users see a change.
 | # | Item | Needed for | How |
 |---|---|---|---|
 | 1 | GRBL 1.1 `[OPT:]` letters (`N`, `Z`, `H`, `M`, `+`, `2`) | 4.3 | GRBL interface documentation, real board |
-| 2 | grblHAL: whether plain `$I` already contains `[NEWOPT:]` / `[FIRMWARE:]`, or only `$I+` | 4.2 | Real board |
+| 2 | grblHAL: whether plain `$I` already contains `[NEWOPT:]` / `[FIRMWARE:]`, or only `$I+` | 4.2 | **Confirmed** (1.1f.20261117): plain `$I` has both |
 | 3 | grblHAL: automatic report command and its interval setting | 5.4, phase 6 | Wiki, real board |
-| 4 | grblHAL and FluidNC: longest accepted line and RX buffer size | 5.4 | Source, real board. Until confirmed: 80 characters and 128 bytes |
-| 5 | FluidNC: persisting runtime config changes (`$CD=<file>`) and which keys need a restart | 11.3 | FluidNC wiki, real board |
+| 4 | grblHAL and FluidNC: longest accepted line and RX buffer size | 5.4 | Source, real board. Until confirmed: 79 characters and 128 bytes |
+| 5 | FluidNC: persisting runtime config changes (`$CD=<file>`) and which keys need a restart | 11.3 | **Confirmed** (4.1.1): `$CD=<file>` saves; pins need the file and a restart |
 | 6 | FluidNC: M62–M65 numbering, canned cycles, tool length commands, G61 | 1, 7 | FluidNC wiki, source |
-| 7 | FluidNC: config key names used in 11.4 | 11.4 | `$CD` output of a real board |
+| 7 | FluidNC: config key names used in 11.4 | 11.4 | **Confirmed** (4.1.1); the axes are listed as `X:`, `Y:`... |
 | 8 | Machine envelope rules on grblHAL and FluidNC | 11.4 | Home a real machine and compare |
 | 9 | Laser test pulse sequence at standstill | 14 | Real laser, low power |
-| 10 | Whether `G4P0` is answered only after motion ends on all three | 8.2 | Real boards. GRBL 1.1: yes by design (a dwell synchronises the planner) |
+| 10 | Whether `G4P0` is answered only after motion ends on all three | 8.2 | grblHAL: **confirmed** (1.1f.20261117). GRBL 1.1: yes by design (a dwell synchronises the planner) |
 | 11 | Serial control-line behaviour of common ESP32 boards | 4.1 | Real boards |
 | 12 | Jog feeder constants | 9.2 | Bench tuning |
 | 13 | grblHAL plasma plugin: the exact `$I` plugin line (`[PLUGIN:PLASMA (<mode>) v...]`) and `THC` in `[NEWOPT:]` | 14 | Real board with the plugin |
@@ -914,7 +918,42 @@ flavours, and a CHANGELOG entry where users see a change.
 | 16 | grblHAL plasma plugin: the material M-code (`Plasma_SelectMaterial`, probably M190) if material tables are used | 14 | Plugin source |
 | 17 | grblHAL `$EA` / `$EE` line format (`[ALARMCODE:n\|\|text]` assumed) and FluidNC `$A` / `$E` output (`[MSG:n: text]` assumed) | 15 | Board report |
 | 18 | grblHAL travel envelope: whether its homing options (force origin, `$22` bits) change GRBL's `[-travel, 0]` rule, and how a rotary A reports `$133` | 11.4 | Board report, home a real machine |
-| 19 | FluidNC: the axis count from the number of `MPos:` values, and `$S` output | 4.2 | Board report |
+| 19 | FluidNC: the axis count from the number of `MPos:` values, and `$S` output | 4.2 | Axis count **confirmed** (4.1.1, four axes); `$S` open |
+
+Seen on a real grblHAL board (1.1f.20261117, ESP32-S3, nothing attached, 2026-12-22):
+
+- `$EA` lines are `[ALARMCODE:n||text]` as assumed (item 17).
+- `H:` is only reported after homing and in the complete report (`0x87`). Every reset clears the homing, also at rest,
+  without a report: the app asks with `0x87` after each one. Soft limits are only checked on homed axes.
+- With "Homing on startup required" (`$22` bit 2) `$X` is refused with error 46 (ALARM:11), with a held limit switch in
+  strict mode with error 45 (ALARM:12). `$H` is accepted.
+- With `$120` = 10 a jog cancel or feed hold during the acceleration can hang in `Jog` / `Hold:1`; only a reset ends it,
+  with ALARM:3. Not seen at 100 mm/s² and more.
+- Turning an input's polarity round (`$5`, `$14`) changes `Pn:` but raises no alarm: that needs an edge on the pin.
+
+Seen on a real FluidNC board (4.1.1, ESP32-S3, nothing attached, 2026-12-22):
+
+- `$A` / `$E` lines are plain `9: Homing Fail Approach` (item 17). Opening the port does not restart the board.
+- After ALARM:1, 2, 13 or 16 `$X` is answered with ok but the board stays in `Alarm` until a reset. The app cannot see
+  the code of an alarm from before it connected, so it always resets a board it finds in `Alarm`.
+- A jog beyond the soft limits is shortened to the end of the travel (no error 15).
+- `0x87`-`0x8A` start macros 0-3: grblHAL's `0x87` (complete report) must never be sent to it.
+- With a limit switch held at the start it reports ALARM:1; after a reset it unlocks and moves both ways, like grblHAL.
+- `$H` with every axis on `cycle: -1` is refused with error 5.
+
+Seen on a real GRBL 1.1 board (1.1h.20190825, Arduino Nano with a CH340, nothing attached, 2026-12-22):
+
+- `$I` gives `[OPT:V,15,128]`: 15 planner blocks, 128 bytes (items 1 and 4). `G4P0` is answered after the motion (item 10).
+- After writing `$100`-`$102` the reported position is rescaled, but the G-code parser keeps its old position until a soft
+  reset: the next relative move has the wrong length. The app resets the board after such a change. FluidNC's source
+  looks the same; not checked on a board.
+- An "ok" gets lost now and then while the status is polled; the line itself is carried out. An independent script shows
+  the same, so it is not the app's reader. Seen only behind a USB hub, whose port failed later: 69 000 lines with the
+  board plugged into the PC lost none. The app sends `$G` every 200 lines of a job, and when the machine rests for a
+  second with answers missing: when `[GC:...]` arrives, every line sent before it is done.
+- After an alarm it is silent for about half a second; while homing it sends no status reports.
+- `$H` without a switch: ALARM:9, then a restart by itself. A reset while homing: ALARM:6. `$20=1` needs `$22=1`.
+- With low accelerations its 15 planner blocks limit the speed of short lines (0.06 mm lines at 10 mm/s²: 4 mm/s).
 
 Smaller "to confirm" notes in sections 1 and 12 belong to the same list: FluidNC homed state, E-stop input, canned
 cycles, tool length commands and G61; the grblHAL automatic report toggle (`0x8C`); the envelope rules in 11.4; the

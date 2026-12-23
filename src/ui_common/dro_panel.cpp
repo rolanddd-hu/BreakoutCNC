@@ -1,9 +1,11 @@
 #include "ui_common/dro_panel.h"
 #include "ui_common/app_window.h"
+#include "ui_common/manual_window.h"
 #include "ui_common/frame_stats.h"
 #include "ui_common/theme.h"
 #include "ui_common/board_panels.h"
 #include "ui_common/gcode_panel.h"
+#include "core/planner/trajectory_planner.h"
 #include "core/scripting/script_path_helper.h"
 #include "imgui.h"
 #include <cstdio>
@@ -13,6 +15,9 @@
 
 namespace rnr::ui {
 namespace {
+
+constexpr const char* kHomingLockedTip =
+    "Homing is locked until every end stop has been checked:\nsettings, Limits & Homing, End Stop Check";
 
 void addArcPoints(std::vector<ImVec2>& pts, ImVec2 center, float radius, float a_min, float a_max, int num_segments) {
     for (int i = 0; i <= num_segments; ++i) {
@@ -247,10 +252,10 @@ void DroAndJogPanel::render(
 {
     perf::ScopedTimer perf_timer("DRO + jog panel");
     float start_cursor_y = ImGui::GetCursorPosY();
-    // A gets its own jog controls only when it is a rotary / independent axis, not a gantry slave
-    // (a firmware board gangs motors itself: its A is always an axis of its own)
-    a_jog_enabled_ = show_fourth_axis_a &&
-                     (telemetry.board_firmware_planned || controller.getConfigShared()->gantryMasterAxis() < 0);
+    // A is shown only while it is an axis of its own (rotary). As a gantry slave it always has the position of its
+    // master axis and is zeroed, homed and jogged with it.
+    if (controller.getConfigShared()->gantryMasterAxis() >= 0) show_fourth_axis_a = false;
+    a_jog_enabled_ = show_fourth_axis_a;
     handleKeyboardJog(controller, telemetry);
 
     // Compact mode for narrow side panels (e.g. 325px Minimal layout): hide MPos/Vel column,
@@ -349,14 +354,15 @@ void DroAndJogPanel::render(
             ? theme::pal().btn_ok
             : theme::pal().btn_neutral);
         const bool single_home = boardCaps(controller, telemetry).home_single_axis;
-        ImGui::BeginDisabled(!single_home);
+        ImGui::BeginDisabled(!single_home || telemetry.homing_locked);
         if (ImGui::Button("H", ImVec2(28.0f, 36.0f))) {
             controller.homeAxis(static_cast<core::Axis>(i));
         }
         ImGui::EndDisabled();
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            if (single_home) ImGui::SetTooltip("Home %s Axis to Home/Limit Switch", axis_names[i]);
+            if (telemetry.homing_locked) ImGui::SetTooltip("%s", kHomingLockedTip);
+            else if (single_home) ImGui::SetTooltip("Home %s Axis to Home/Limit Switch", axis_names[i]);
             else ImGui::SetTooltip("This board homes all axes together: use HOME ALL");
         }
 
@@ -381,18 +387,21 @@ void DroAndJogPanel::render(
         controller.zeroAllWorkAxes();
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Zero Work Coordinate for All Axes (X, Y, Z, A)");
+        ImGui::SetTooltip("Zero Work Coordinate for All Axes (%s)", num_axes == 4 ? "X, Y, Z, A" : "X, Y, Z");
     }
 
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, theme::pal().btn_neutral);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::pal().btn_neutral_hov);
+    ImGui::BeginDisabled(telemetry.homing_locked);
     if (ImGui::Button(compact ? "HOME" : "HOME ALL", ImVec2(btn_w, 34.0f))) {
         controller.homeAllAxes();
     }
+    ImGui::EndDisabled();
     ImGui::PopStyleColor(2);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Run Multi-Axis Homing Sequence (Z Up -> Y -> X) with Pull-Off & Zeroing");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", telemetry.homing_locked ? kHomingLockedTip :
+                          "Run Multi-Axis Homing Sequence (Z Up -> Y -> X) with Pull-Off & Zeroing");
     }
 
     ImGui::SameLine();
@@ -572,6 +581,7 @@ void DroAndJogPanel::render(
     ImGui::SetCursorPosX(pad_offset_x);
     ImGui::SetNextItemWidth(target_w);
     ImGui::SliderFloat("##JogSpeed", &jog_speed_pct_, 5.0f, 100.0f, "Jog Speed: %.0f%%");
+    if (ImGui::IsItemHovered()) renderJogSpeedTooltip(controller, telemetry);
     ImGui::Spacing();
 
     // Custom Vector Graphics Jog Pad with Unified Rubber Depth & Molded Shadow
@@ -802,7 +812,7 @@ void DroAndJogPanel::render(
         const size_t ax_idx = static_cast<size_t>(axis);
         bool mouse_active = ImGui::IsItemActive();
         bool hovered      = ImGui::IsItemHovered();
-        bool kb_active    = (kb_axis_active_[ax_idx] == (pos_dir ? 1 : -1));
+        bool kb_active    = (keyboard_jog_.axisDir(ax_idx) == (pos_dir ? 1 : -1));
 
         bool js_active = false;
         if (js_xy_active_) {
@@ -824,7 +834,7 @@ void DroAndJogPanel::render(
             if (ImGui::IsItemClicked()) {
                 const double step = stepFor(axis);
                 double delta = pos_dir ? step : -step;
-                double feed  = 3000.0 * (jog_speed_pct_ / 100.0f);
+                double feed  = jogStepFeed(jog_speed_pct_, false);
                 controller.jogStep(axis, delta, feed);
             }
         } else {
@@ -1001,8 +1011,8 @@ void DroAndJogPanel::render(
 #else
     const char* one_step = ", Ctrl: one step";
 #endif
-    char hint_text[128];
-    std::snprintf(hint_text, sizeof(hint_text), "Keys: arrows X / Y, Page Up / Down Z%s%s",
+    char hint_text[160];
+    std::snprintf(hint_text, sizeof(hint_text), "Keys: arrows X / Y, Page Up / Down Z%s, Shift: rapid%s",
                   a_jog_enabled_ ? ", Home / End A" : "", step_jog_mode_ ? "" : one_step);
     if (ImGui::Button("STOP JOG", ImVec2(target_w, 38.0f))) {
         controller.jogStop();
@@ -1279,86 +1289,58 @@ void DroAndJogPanel::render(
     }
 }
 
+void DroAndJogPanel::renderJogSpeedTooltip(core::IMotionController& controller,
+                                           const core::TelemetrySnapshot& telemetry) const {
+    char speeds[160] = "";
+    if (step_jog_mode_) {
+        std::snprintf(speeds, sizeof(speeds), "Step moves run at up to %.0f mm/min.\n", jogStepFeed(jog_speed_pct_, false));
+    } else if (!telemetry.board_firmware_planned) {
+        const auto cfg = controller.getConfigShared();
+        const bool imperial = cfg->linear_units == core::LinearUnits::Imperial;
+        const double k = jogSpeedRatio(jog_speed_pct_, false) * 60.0 / (imperial ? 25.4 : 1.0);
+        std::snprintf(speeds, sizeof(speeds), "Now X %.0f, Y %.0f, Z %.0f %s.\n",
+                      planner::TrajectoryPlanner::motionVelocityLimit(*cfg, 0) * k,
+                      planner::TrajectoryPlanner::motionVelocityLimit(*cfg, 1) * k,
+                      planner::TrajectoryPlanner::motionVelocityLimit(*cfg, 2) * k, imperial ? "in/min" : "mm/min");
+    }
+    ImGui::SetTooltip("Speed of the jog buttons and keys, in %% of the maximum speed of each axis.\n%s"
+                      "Hold Shift with a jog key to move at the maximum speed (rapid).", speeds);
+}
+
 void DroAndJogPanel::handleKeyboardJog(
     core::IMotionController& controller,
     const core::TelemetrySnapshot& telemetry)
 {
-    ImGuiIO& io = ImGui::GetIO();
+    const ImGuiIO& io = ImGui::GetIO();
 
-    // Never steal keys from text fields (MDI input, numeric inputs) or while E-Stop is active
-    if (io.WantTextInput || telemetry.state == core::ControllerState::EStop) {
-        if (kb_axis_active_ != std::array<int, 4>{0, 0, 0, 0}) {
-            controller.jogStop();
-            kb_axis_active_ = {0, 0, 0, 0};
-        }
-        return;
-    }
+    KeyboardJog::Input in;
+    in.pos_down = {ImGui::IsKeyDown(ImGuiKey_RightArrow), ImGui::IsKeyDown(ImGuiKey_UpArrow),
+                   ImGui::IsKeyDown(ImGuiKey_PageUp), ImGui::IsKeyDown(ImGuiKey_Home)};
+    in.neg_down = {ImGui::IsKeyDown(ImGuiKey_LeftArrow), ImGui::IsKeyDown(ImGuiKey_DownArrow),
+                   ImGui::IsKeyDown(ImGuiKey_PageDown), ImGui::IsKeyDown(ImGuiKey_End)};
+    // Never steal keys from text fields (MDI input, numeric inputs) or from the user manual, which scrolls with them
+    in.text_input = io.WantTextInput || ManualWindow::hasKeyboard();
+    in.estop      = telemetry.state == core::ControllerState::EStop;
+    in.step       = step_jog_mode_ || io.KeyCtrl; // Ctrl (Cmd on macOS): one step per key press in continuous mode
+    in.a_enabled  = a_jog_enabled_;
+    const KeyboardJog::Output out = keyboard_jog_.update(in);
 
-    // Step mode, or Ctrl (Cmd on macOS) held in continuous mode: each key press moves one step increment
-    if (step_jog_mode_ || io.KeyCtrl) {
-        // Stop any residual continuous jogging if user switched to step mode while keys were held
-        if (kb_axis_active_ != std::array<int, 4>{0, 0, 0, 0}) {
-            controller.jogStop();
-            kb_axis_active_ = {0, 0, 0, 0};
-        }
-
-        const double step = static_cast<double>(step_size_mm_);
-        const double feed = 3000.0 * (jog_speed_pct_ / 100.0f);
-
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) controller.jogStep(core::Axis::X,  step, feed);
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow,  false)) controller.jogStep(core::Axis::X, -step, feed);
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow,    false)) controller.jogStep(core::Axis::Y,  step, feed);
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow,  false)) controller.jogStep(core::Axis::Y, -step, feed);
-        if (ImGui::IsKeyPressed(ImGuiKey_PageUp,     false)) controller.jogStep(core::Axis::Z,  step, feed);
-        if (ImGui::IsKeyPressed(ImGuiKey_PageDown,   false)) controller.jogStep(core::Axis::Z, -step, feed);
-        if (a_jog_enabled_) {
+    if (out.stop_all) controller.jogStop();
+    const bool   rapid = io.KeyShift;
+    const double speed = jogSpeedRatio(jog_speed_pct_, rapid);
+    const double feed  = jogStepFeed(jog_speed_pct_, rapid);
+    for (size_t a = 0; a < 4; ++a) {
+        const auto axis = static_cast<core::Axis>(a);
+        if (out.stop_axis[a]) controller.jogStopAxis(axis);
+        // Re-sent every frame while held: the controller stops the axis if the refresh stops (dead-man), and a new
+        // speed (Shift pressed or released) is reached with the axis' acceleration
+        if (out.continuous[a] != 0) controller.jogStartContinuous(axis, out.continuous[a] > 0, speed);
+        if (out.steps[a] != 0) {
+            double step = static_cast<double>(step_size_mm_);
             // A takes the step value as shown, in degrees
-            const bool imperial = controller.getConfigShared()->linear_units == core::LinearUnits::Imperial;
-            const double a_step = imperial ? step / 25.4 : step;
-            if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) controller.jogStep(core::Axis::A,  a_step, feed);
-            if (ImGui::IsKeyPressed(ImGuiKey_End,  false)) controller.jogStep(core::Axis::A, -a_step, feed);
+            if (a == 3 && controller.getConfigShared()->linear_units == core::LinearUnits::Imperial) step /= 25.4;
+            controller.jogStep(axis, out.steps[a] * step, feed);
         }
-        return;
-    }
-
-    // Continuous Mode: Support simultaneous multi-axis motion!
-    // When X, Y, and Z arrow/page keys are pressed together, all 3 axes move concurrently.
-    const double speed_ratio = static_cast<double>(jog_speed_pct_ / 100.0f);
-
-    struct AxisKeyBinding {
-        core::Axis axis;
-        size_t         index;
-        ImGuiKey       pos_key;
-        ImGuiKey       neg_key;
-    };
-
-    static const AxisKeyBinding kBindings[4] = {
-        {core::Axis::X, 0, ImGuiKey_RightArrow, ImGuiKey_LeftArrow},
-        {core::Axis::Y, 1, ImGuiKey_UpArrow,    ImGuiKey_DownArrow},
-        {core::Axis::Z, 2, ImGuiKey_PageUp,     ImGuiKey_PageDown},
-        {core::Axis::A, 3, ImGuiKey_Home,       ImGuiKey_End},
-    };
-
-    for (const auto& b : kBindings) {
-        if (b.axis == core::Axis::A && !a_jog_enabled_) {
-            if (kb_axis_active_[3] != 0) controller.jogStopAxis(core::Axis::A);
-            kb_axis_active_[3] = 0;
-            continue;
-        }
-        bool pos_down = ImGui::IsKeyDown(b.pos_key);
-        bool neg_down = ImGui::IsKeyDown(b.neg_key);
-
-        int desired = 0;
-        if (pos_down && !neg_down) desired = 1;
-        else if (neg_down && !pos_down) desired = -1;
-
-        if (desired != 0) {
-            // Re-sent every frame while held: the controller stops the axis if the refresh stops (dead-man)
-            controller.jogStartContinuous(b.axis, desired > 0, speed_ratio);
-        } else if (kb_axis_active_[b.index] != 0) {
-            controller.jogStopAxis(b.axis);
-        }
-        kb_axis_active_[b.index] = desired;
     }
 }
 

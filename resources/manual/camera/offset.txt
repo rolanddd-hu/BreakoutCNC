@@ -1,0 +1,24 @@
+# Calibration 1: camera offset
+keywords: camera calibration step 1 xy offset dent mark crosshair store offset distance spindle
+
+The camera does not look at the tool but beside it. This step measures the distance between them.
+
+image: camera_offset.png
+@ 18,47,196,28 | left | Step 1 | Blue: this step.
+@ 18,180,196,30 | left | 1A: mark | Press it with the tool on the mark. Sets X 0 Y 0.
+@ 222,180,196,30 | right | 1B: store | Press it with the crosshair on the mark.
+@ 18,222,74,64 | left | Result | You can type the distance too.
+@ 222,311,196,30 | right | Next | To step 2.
+@ 18,311,196,30 | left bottom 4 | Cancel | Ends the calibration.
+
+## How to do it
+
++ Clamp a piece of scrap and put in a pointed tool.
++ Lower the tool until it leaves a small dent. The spindle is off.
++ Press **1A. Zero XY & Mark Dent**.
++ Raise Z. Jog in X and Y until the crosshair in the toolpath view is exactly on the dent.
++ Press **1B. Store Offset**.
+
+tip: Use **STEP INCREMENT** with 0.1 or 0.01 mm for the last bit.
+
+see: camera/camera, camera/fov, dro/jog_step

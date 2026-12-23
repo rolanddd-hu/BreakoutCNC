@@ -39,6 +39,13 @@ AlarmInfo fluidNcAlarmInfo(int code) {
     }
 }
 
+bool alarmNeedsReset(Flavour f, int code) noexcept {
+    if (code == 1 || code == 2) return true; // Hard and soft limit
+    if (f == Flavour::GrblHal) return code == 10 || code == 17 || code == 20; // E-stop, motor fault
+    if (f == Flavour::FluidNC) return code == 13 || code == 16;               // Hard stop, expander reset
+    return false;
+}
+
 bool parseEnumeratedCode(const std::string& body, int& code, std::string& text) {
     const size_t bar = body.find('|');
     if (bar == 0 || bar == std::string::npos) return false;

@@ -1,0 +1,27 @@
+# Machine test 2: directions
+keywords: machine test stage 2 axis direction nudge flip invert confirm verified z first motor wrong way
+
+Each axis moves a very short way at low speed. You check that it goes the right way.
+
+image: mach3_stage2.png
+@ 24,207,466,31 | right | Way and speed | Leave them small.
+@ 27,276,167,34 | left | Z first | It must go **up** with **+Z**.
+@ 205,276,215,34 | right top 19 | What must happen | For each axis, seen from the front.
+@ 442,332,150,24 | left top 4 | Move | One short move. **The axis moves.**
+@ 607,357,103,24 | right | Turn round | When the axis went the wrong way.
+@ 734,332,124,24 | right | Confirm | When it went the right way.
+@ 729,281,47,20 | right dot | Verified | Green: this axis is checked.
+
+## How to do it
+
++ Bring all axes by hand to about the middle, with the drives off. Then switch on the drives.
++ Reset the E-stop with the red button at the top.
++ Press **Nudge +Z**. The tool must go **up**, away from the table.
++ Wrong way? Press **Flip Z Direction** and try again.
++ Press **Confirm** and go on with X, Y and A.
+
+warning: Begin with Z and a free space under the tool. When Z runs the wrong way, the tool drives into the table.
+
+note: With two motors on a gantry both must turn the same way. Watch both sides. When they work against each other press `Esc` at once.
+
+see: mach3/stage3, motors/axis

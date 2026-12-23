@@ -26,12 +26,12 @@ struct FirmwareProfile {
     std::string board_name;                 // grblHAL "[BOARD:...]"
     size_t      planner_blocks = 15;
     size_t      rx_buffer_bytes = 128;
-    size_t      max_line_chars = 80;
+    size_t      max_line_chars = 79;       // GRBL 1.1: 80 with the end of the text
     uint8_t     axis_count = 3;
     std::string axis_letters = "XYZ";
     bool        reports_line_numbers = false; // Ln: in status reports (we then send N words)
     bool        reports_homed = false;        // grblHAL H:
-    bool        top_bit_realtime = false;     // grblHAL RT+: use 0x80..0x82 instead of ? ! ~
+    bool        top_bit_realtime = false;     // grblHAL: 0x80..0x82 instead of ? ! ~ (those can be off: RT-)
     bool        home_single_axis = false;
     bool        has_mist = false;             // M7
     bool        variable_spindle = true;
@@ -47,11 +47,13 @@ struct FirmwareProfile {
     bool        reports_inches = false;       // $13
     bool        homing_enabled = false;       // $22
     bool        soft_limits = false;          // $20
+    bool        hard_limits = false;          // $21
     bool        laser_mode = false;           // $32
     double      max_spindle_rpm = 1000.0;     // $30
     double      min_spindle_rpm = 0.0;        // $31
     std::array<double, 4> steps_per_mm{250.0, 250.0, 250.0, 250.0};
     std::array<double, 4> max_rate_mm_min{500.0, 500.0, 500.0, 500.0};
+    bool        rates_read = false;        // The board reported $110-$113
     std::array<double, 4> accel_mm_s2{10.0, 10.0, 10.0, 10.0};
     std::array<double, 4> max_travel_mm{200.0, 200.0, 200.0, 200.0};
     uint8_t     homing_dir_invert_mask = 0;   // $23

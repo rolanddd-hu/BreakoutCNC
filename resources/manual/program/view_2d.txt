@@ -1,0 +1,22 @@
+# Toolpath view from above
+keywords: 2d top view toolpath crosshair dashed lines grid origin zero follow endmill torch laser center
+
+**View: 2D** looks straight down on the program. Use it to line up the tool with the workpiece and with the grid.
+
+image: program_view_2d.png
+@ 83,17,60,20 | left top 4 | 2D view | Click it for the 3D view.
+@ 347,17,106,20 | right top 4 | Follow the tool | Keeps the tool in the middle.
+@ 166,454,53,22 | left | Work zero | X 0, Y 0 of the active work offset.
+@ 356,351,29,29 | left dot | Tool | The dashed lines cross at the tool.
+@ 493,364,368,6 | right dot | Dashed lines | From edge to edge, to line up the tool.
+@ 673,140,1,184 | right dot | Rapid moves | Dashed and gray. They do not cut.
+@ 167,68,580,184 | right dot | Outline | Blue: not cut yet.
+
+## Good to know
+
+- The view cannot be turned in 2D. Zoom and move work as in 3D.
+- **Reset View** is only there in 3D.
+- In BreakoutCut the box is called **Follow Torch** or **Follow Laser**.
+- With an alignment camera, the camera picture can be shown behind the 2D drawing.
+
+see: program/view, program/view_options, camera/overlay

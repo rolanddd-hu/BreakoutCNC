@@ -1,0 +1,25 @@
+# Machine test 1: inputs at rest
+keywords: machine test stage 1 pin polarity sanity invert triggered while idle clear open inputs e-stop probe
+
+The test goes through the machine in five stages, from harmless to moving. The first one checks the inputs. **Nothing moves.**
+
+image: mach3_stage1.png
+@ 27,48,366,27 | left top 4 | Emergency stop | In every stage. `Esc` does the same.
+@ 14,99,925,26 | right | The five stages | Blue: the one you see.
+@ 479,240,69,20 | right dot top 25 | Good | Green: not active at rest.
+@ 481,267,352,28 | right | Wrong polarity | Red: active although nothing is pressed.
+@ 695,269,97,24 | right bottom 14 | Quick fix | Turns the polarity round.
+@ 29,295,536,18 | left | Not used | No input is set for it.
+@ 250,537,93,29 | left top | Next stage | When everything is green.
+@ 349,537,133,29 | right top 4 | Save | Ends the test and keeps the import.
+@ 490,537,448,29 | right | Undo | Goes back to the settings before the import.
+
+## How to do it
+
++ Release the E-stop button. No switch may be pressed and the probe must not touch.
++ Look at the column **Live Idle State**. Every input in use must be green.
++ Is one red? Press **Invert Polarity** in its row.
+
+note: The picture shows the sample profile without a machine. That is why four inputs are red.
+
+see: mach3/stage2, io/inputs

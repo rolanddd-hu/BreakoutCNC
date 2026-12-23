@@ -1,0 +1,26 @@
+# Spindle start and stop times
+keywords: acceleration ramp times spindle up down seconds wait dwell reach speed delay
+
+A spindle needs time to reach its speed and to stop. After M3 a program waits until it is fast enough.
+
+image: spindle_ramp.png
+@ 13,164,424,29 | left | Title | Shows both times, also when it is closed.
+@ 85,200,136,29 | left top 4 | Ramp-up | Seconds from 0 to full speed.
+@ 313,200,119,29 | right | Ramp-down | Seconds until the spindle stands still.
+
+## Find the right times
+
++ Start the spindle at its highest speed and count the seconds until the sound no longer changes. Enter this time as **Ramp-Up**, and add half a second.
++ Stop it and count until it stands still. Enter this time as **Ramp-Down**.
+
+Both can be 0 to 30 seconds.
+
+## What they do
+
+- After M3 the program waits for the ramp-up time, so the tool does not cut while the spindle is still slow.
+- On the RNR board the speed falls over the ramp-down time when you switch the spindle off by hand and when a program stops at `M0`. The output goes off after that.
+- The status shows **SPINDLE RAMP** or **SPINDLE STOP** with the percentage, and the bar under the position moves with it.
+
+warning: Too short a time lets the tool touch the material before the spindle is fast enough. That can break the tool.
+
+see: spindle/feed, start/status

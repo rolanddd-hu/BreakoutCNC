@@ -1,0 +1,28 @@
+# Machine test 5: outputs
+keywords: machine test stage 5 spindle outputs relay out1 out4 toggle rpm test on stop m5 complete finish save
+
+The last stage switches the outputs and lets the spindle run for a moment.
+
+image: mach3_stage5.png
+@ 27,229,609,27 | left | Outputs | Switch each one on and off. You hear the relay.
+@ 246,321,286,24 | right | Speeds | Blue is chosen. Or type a number at the left.
+@ 27,352,204,27 | left | Spindle on | **The spindle starts.**
+@ 241,352,153,27 | right | Spindle off | Stops it.
+@ 27,404,323,27 | left | Done | When outputs and spindle work.
+@ 349,478,133,29 | right top 25 | Save | Keeps everything. The test is finished.
+
+## How to do it
+
++ Take the tool and the chuck key out of the spindle. Close the door.
++ Press the four **Toggle** buttons and check what is switched.
++ Choose a low speed that your spindle allows and press **Test Spindle ON**.
++ Does it turn the right way, with about the right speed? Press **STOP SPINDLE (M5)**.
++ Press the green button, then **Save Settings & Close**.
+
+warning: An output can start the spindle, a pump or the torch. Keep your hands away from the machine.
+
+## Afterwards
+
+Do the *End Stop Check*, home the machine, and run your first program in the air.
+
+see: limits/endstops, start/run_job, spindle/feed

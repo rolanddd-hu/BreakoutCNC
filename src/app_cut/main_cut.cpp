@@ -7,12 +7,14 @@
 #include "ui_common/io_settings_panel.h"
 #include "ui_common/toolpath_viewport.h"
 #include "ui_common/dro_panel.h"
+#include "ui_common/settings_search.h"
 #include "ui_common/io_status_bar.h"
 #include "ui_common/gcode_panel.h"
 #include "ui_common/app_dir.h"
 #include "ui_common/remote_upload.h"
 #include "ui_common/app_shell.h"
 #include "ui_common/machine_settings_sections.h"
+#include "ui_common/steps_calibration_card.h"
 #include "core/util/utf8_path.h"
 #include "ui_common/scripting_panel.h"
 #include "ui_common/workspace_panel.h"
@@ -24,6 +26,7 @@
 #include "ui_common/camera_panel.h"
 #include "ui_common/board_panels.h"
 #include "ui_common/fake_board_mode.h"
+#include "ui_common/fake_board_panel.h"
 #include "imgui.h"
 
 #include <fstream>
@@ -86,6 +89,7 @@ int main(int argc, char** argv) {
     ui::ToolpathViewport  viewport;
     viewport.setFollowToolLabel("Follow Torch");
     ui::DroAndJogPanel    dro_panel;
+    ui::SettingsSearch    settings_search;
     ui::GCodeProgramPanel gcode_panel;
     ui::ScriptingPanel    scripting_panel;
     ui::WorkspacePanel    workspace_panel;
@@ -318,6 +322,7 @@ int main(int argc, char** argv) {
             controller.triggerEStop();
         }
         ui::renderSettingsSaveWarning(settings_save_error);
+        if (fake_board) ui::renderFakeBoardPanel(controller);
 
         // Process any pending remote G-Code upload from the web server
         {
@@ -483,17 +488,18 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
             ImGui::BeginChild("##PlasmaRightCol", ImVec2(right_col_w, workspace_h), false, ImGuiWindowFlags_NoScrollbar);
             {
+                settings_search.renderField(); // Above the scrolling part, so it stays in view
                 ImGui::BeginChild("##PlasmaSettingsScroll", ImVec2(0.0f, 0.0f), true);
                 {
                     // -----------------------------------------------------------------
                     // USB MOTION CONTROLLER & CONNECTION (RNR ECO MOTION 2.0)
                     // -----------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_usb_open, ImGuiCond_Once);
-                    bool usb_hdr_open = ImGui::CollapsingHeader("Connection");
-                    if (usb_hdr_open != saved_settings.ui.header_usb_open) {
-                        saved_settings.ui.header_usb_open = usb_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool usb_hdr_open = settings_search.header(
+                        "Connection",
+                        "board controller usb serial com port baud rate baudrate network ethernet wifi tcp "
+                        "telnet ip address host connect disconnect simulator grbl grblhal fluidnc rnr dtr "
+                        "step pulse rate khz firmware driver unlock",
+                        saved_settings.ui.header_usb_open, markSettingsDirty);
                     if (usb_hdr_open) {
                         ui::IoStatusBar::renderUsbConnectionSection(controller, telemetry, [&]() {
                             markSettingsDirty();
@@ -505,26 +511,31 @@ int main(int argc, char** argv) {
                     // -----------------------------------------------------------------
                     if (board_caps.family == board::Family::FirmwarePlanned) {
                         static bool board_settings_open = false;
-                        ImGui::SetNextItemOpen(board_settings_open, ImGuiCond_Once);
-                        board_settings_open = ImGui::CollapsingHeader("Board Settings");
-                        if (board_settings_open) ui::renderFirmwareSettings(controller, telemetry);
+                        const bool setting_found = settings_search.active() &&
+                                                   ui::firmwareSettingsMatch(controller, settings_search);
+                        if (settings_search.header(
+                                "Board Settings",
+                                "grbl grblhal fluidnc firmware $$ backup restore read write",
+                                board_settings_open, {}, setting_found)) {
+                            ui::renderFirmwareSettings(controller, telemetry, &settings_search);
+                        }
                         static bool board_console_open = false;
-                        ImGui::SetNextItemOpen(board_console_open, ImGuiCond_Once);
-                        board_console_open = ImGui::CollapsingHeader("Board Console");
-                        if (board_console_open) ui::renderBoardConsole(controller, telemetry);
+                        if (settings_search.header(
+                                "Board Console",
+                                "terminal command line log exchange report $$ grbl grblhal fluidnc diagnostics",
+                                board_console_open)) {
+                            ui::renderBoardConsole(controller, telemetry);
+                        }
                     }
-                    ImGui::Spacing();
 
                     if (current_op_mode == core::OperationMode::Plasma) {
                     // -------------------------------------------------------------
                     // PLASMA TORCH & PROCESS CONTROL
                     // -------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_spindle_open, ImGuiCond_Once);
-                    bool torch_hdr_open = ImGui::CollapsingHeader("Torch");
-                    if (torch_hdr_open != saved_settings.ui.header_spindle_open) {
-                        saved_settings.ui.header_spindle_open = torch_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool torch_hdr_open = settings_search.header(
+                        "Torch",
+                        "plasma pierce delay time dry run floating head touch off g31 feed override rate",
+                        saved_settings.ui.header_spindle_open, markSettingsDirty);
                     if (torch_hdr_open) {
                         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::theme::pal().card_bg);
                         ImGui::PushStyleColor(ImGuiCol_Border,  ui::theme::pal().card_border);
@@ -556,12 +567,12 @@ int main(int argc, char** argv) {
                             }
 
                             if (ImGui::Button("Floating-Head Z Touch-Off (G31 Probe)", ImVec2(-1.0f, 30.0f))) {
-                                controller.probeAxis(core::Axis::Z, -30.0, 400.0);
+                                controller.probeAxis(core::Axis::Z, -30.0, 0.0); // 0: IHS Search Speed
                             }
                         }
                         ImGui::EndChild();
 
-                        ImGui::Spacing();
+                        if (!settings_search.active()) ImGui::Spacing();
 
                         // Card: Feed Rate & Pierce Delay
                         ImGui::BeginChild("##TorchFeedCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
@@ -679,17 +690,14 @@ int main(int argc, char** argv) {
                         ImGui::PopStyleColor(2);
                     }
 
-                    ImGui::Spacing();
-
                     // -------------------------------------------------------------
                     // TORCH HEIGHT CONTROL (THC)
                     // -------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_vfd_open, ImGuiCond_Once);
-                    bool thc_hdr_open = ImGui::CollapsingHeader("Torch Height Control");
-                    if (thc_hdr_open != saved_settings.ui.header_vfd_open) {
-                        saved_settings.ui.header_vfd_open = thc_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool thc_hdr_open = settings_search.header(
+                        "Torch Height Control",
+                        "thc arc voltage arc ok up down pin input active low anti dive antidive corner lock "
+                        "tracking z speed min max delay",
+                        saved_settings.ui.header_vfd_open, markSettingsDirty);
                     if (thc_hdr_open && board_caps.board_thc) {
                         // grblHAL plasma plugin: the board waits for Arc OK and corrects the height itself
                         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::theme::pal().card_bg);
@@ -813,7 +821,7 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndChild();
 
-                        ImGui::Spacing();
+                        if (!settings_search.active()) ImGui::Spacing();
 
                         // Card: THC Parameters
                         ImGui::BeginChild("##ThcParamsCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
@@ -858,7 +866,7 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndChild();
 
-                        ImGui::Spacing();
+                        if (!settings_search.active()) ImGui::Spacing();
 
                         // Card: THC Hardware Input Pins
                         ImGui::BeginChild("##ThcPinsCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
@@ -913,17 +921,14 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    ImGui::Spacing();
-
                     // -------------------------------------------------------------
                     // OHMIC SENSE & FLOATING HEAD (IHS / PROBE)
                     // -------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_probe_settings_open, ImGuiCond_Once);
-                    bool probe_hdr_open = ImGui::CollapsingHeader("Initial Height Sensing");
-                    if (probe_hdr_open != saved_settings.ui.header_probe_settings_open) {
-                        saved_settings.ui.header_probe_settings_open = probe_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool probe_hdr_open = settings_search.header(
+                        "Initial Height Sensing",
+                        "ihs probe ohmic floating head switch offset search speed distance pin input active low touch "
+                        "off before each every pierce automatic plate",
+                        saved_settings.ui.header_probe_settings_open, markSettingsDirty);
                     if (probe_hdr_open) {
                         core::MachineConfig cfg = *controller.getConfigShared();
                         bool probe_changed = false;
@@ -970,7 +975,7 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndChild();
 
-                        ImGui::Spacing();
+                        if (!settings_search.active()) ImGui::Spacing();
 
                         // Card: Probe Dimensions & Speeds
                         ImGui::BeginChild("##IhsParamsCard", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
@@ -978,15 +983,21 @@ int main(int argc, char** argv) {
                             ImGui::TextColored(ui::theme::pal().heading, "SWITCH & SEARCH");
                             ImGui::Spacing();
 
-                            float switch_offset = static_cast<float>(cfg.probe.plate_thickness_mm);
+                            float switch_offset = static_cast<float>(cfg.probe.floating_head_travel_mm);
                             ImGui::SetNextItemWidth(140.0f);
                             if (ImGui::InputFloat("Floating Head Switch Offset (mm)", &switch_offset, 0.1f, 1.0f, "%.3f mm")) {
-                                cfg.probe.plate_thickness_mm = std::max(0.0f, switch_offset);
+                                cfg.probe.floating_head_travel_mm = std::clamp(static_cast<double>(switch_offset), 0.0,
+                                                                               core::ProbeConfig::kMaxFloatingHeadTravelMm);
                                 probe_changed = true;
                             }
                             if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Mechanical switch travel distance before switch trips (subtracted during IHS zeroing). Set to 0.0 for Ohmic contact.");
+                                ImGui::SetTooltip("How far Z moves down after the tip has touched the sheet until the switch trips.\nSet to 0.0 for ohmic contact.");
                             }
+                            ImGui::PushTextWrapPos(0.0f);
+                            ImGui::TextDisabled("Used by Floating-Head Z Touch-Off: work Z 0 is the sheet surface, this far above the "
+                                                "point where the switch trips. With a floating head, measure it: at 0 the torch "
+                                                "ends up too low.");
+                            ImGui::PopTextWrapPos();
 
                             float search_feed = static_cast<float>(cfg.probe.fast_feed_mm_min);
                             ImGui::SetNextItemWidth(140.0f);
@@ -994,6 +1005,30 @@ int main(int argc, char** argv) {
                                 cfg.probe.fast_feed_mm_min = std::max(20.0f, search_feed);
                                 probe_changed = true;
                             }
+
+                            ImGui::Spacing();
+                            if (ImGui::Checkbox("Touch off before each pierce", &cfg.probe.touch_off_before_pierce)) {
+                                probe_changed = true;
+                            }
+                            ImGui::BeginDisabled(!cfg.probe.touch_off_before_pierce);
+                            float search_mm = static_cast<float>(cfg.probe.touch_off_search_mm);
+                            ImGui::SetNextItemWidth(140.0f);
+                            if (ImGui::InputFloat("Search Below Sheet (mm)", &search_mm, 1.0f, 5.0f, "%.1f mm")) {
+                                cfg.probe.touch_off_search_mm = std::clamp(static_cast<double>(search_mm),
+                                                                           core::ProbeConfig::kMinTouchOffSearchMm,
+                                                                           core::ProbeConfig::kMaxTouchOffSearchMm);
+                                probe_changed = true;
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                ImGui::SetTooltip("How much lower than the last sheet height the torch may search.\nIf the switch has not tripped by then, the job pauses without firing.");
+                            }
+                            ImGui::PushTextWrapPos(0.0f);
+                            ImGui::TextDisabled("During a program: before every torch start the head goes down until the switch "
+                                                "trips, work Z 0 is set to the sheet there, and the torch fires at the program's "
+                                                "pierce height. Without contact the job pauses and the torch does not fire. Not "
+                                                "used in dry run.");
+                            ImGui::PopTextWrapPos();
                         }
                         ImGui::EndChild();
 
@@ -1009,12 +1044,11 @@ int main(int argc, char** argv) {
                         // -------------------------------------------------------------
                         // LASER SOURCE & POWER CONTROL (PWM / M4)
                         // -------------------------------------------------------------
-                        ImGui::SetNextItemOpen(saved_settings.ui.header_laser_power_open, ImGuiCond_Once);
-                        bool laser_power_hdr_open = ImGui::CollapsingHeader("Laser Power");
-                        if (laser_power_hdr_open != saved_settings.ui.header_laser_power_open) {
-                            saved_settings.ui.header_laser_power_open = laser_power_hdr_open;
-                            markSettingsDirty();
-                        }
+                        const bool laser_power_hdr_open = settings_search.header(
+                            "Laser Power",
+                            "pwm duty source co2 diode fiber s value s1000 s255 dynamic m4 corner floor override "
+                            "focal z lock ignore min max",
+                            saved_settings.ui.header_laser_power_open, markSettingsDirty);
                         if (laser_power_hdr_open) {
                             core::MachineConfig cfg = *controller.getConfigShared();
                             bool changed = false;
@@ -1209,17 +1243,13 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        ImGui::Spacing();
-
                         // -------------------------------------------------------------
                         // LASER ALIGNMENT, PULSE & FRAMING
                         // -------------------------------------------------------------
-                        ImGui::SetNextItemOpen(saved_settings.ui.header_laser_alignment_open, ImGuiCond_Once);
-                        bool laser_align_hdr_open = ImGui::CollapsingHeader("Laser Alignment & Framing");
-                        if (laser_align_hdr_open != saved_settings.ui.header_laser_alignment_open) {
-                            saved_settings.ui.header_laser_alignment_open = laser_align_hdr_open;
-                            markSettingsDirty();
-                        }
+                        const bool laser_align_hdr_open = settings_search.header(
+                            "Laser Alignment & Framing",
+                            "frame bounding box red dot pointer offset test pulse fire duration beam speed",
+                            saved_settings.ui.header_laser_alignment_open, markSettingsDirty);
                         if (laser_align_hdr_open) {
                             core::MachineConfig cfg = *controller.getConfigShared();
                             bool changed = false;
@@ -1341,8 +1371,10 @@ int main(int argc, char** argv) {
                                 }
 
                                 if (ImGui::Button("Zero Work Coordinates to Red Dot", ImVec2(-1.0f, 28.0f))) {
-                                    controller.setWorkPosition(core::Axis::X, telemetry.work_pos_mm[0] - cfg.laser.red_dot_offset_x_mm);
-                                    controller.setWorkPosition(core::Axis::Y, telemetry.work_pos_mm[1] - cfg.laser.red_dot_offset_y_mm);
+                                    controller.zeroWorkAtRedDot();
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Sets work X0 Y0 where the red dot is now.\nThe laser beam is then at Offset X, Offset Y.");
                                 }
                             }
                             ImGui::EndChild();
@@ -1356,17 +1388,13 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        ImGui::Spacing();
-
                         // -------------------------------------------------------------
                         // AIR ASSIST & AUXILIARY OUTPUTS
                         // -------------------------------------------------------------
-                        ImGui::SetNextItemOpen(saved_settings.ui.header_laser_air_open, ImGuiCond_Once);
-                        bool laser_air_hdr_open = ImGui::CollapsingHeader("Air Assist & Exhaust");
-                        if (laser_air_hdr_open != saved_settings.ui.header_laser_air_open) {
-                            saved_settings.ui.header_laser_air_open = laser_air_hdr_open;
-                            markSettingsDirty();
-                        }
+                        const bool laser_air_hdr_open = settings_search.header(
+                            "Air Assist & Exhaust",
+                            "laser pre flow post flow preflow postflow delay fan coolant output",
+                            saved_settings.ui.header_laser_air_open, markSettingsDirty);
                         if (laser_air_hdr_open) {
                             core::MachineConfig cfg = *controller.getConfigShared();
                             bool changed = false;
@@ -1407,12 +1435,18 @@ int main(int argc, char** argv) {
                                     cfg.laser.air_preflow_s = preflow;
                                     changed = true;
                                 }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("With auto air assist: a program switches the air on and waits this long\nbefore the laser fires. No wait while the air is still on from the last cut.");
+                                }
 
                                 float postflow = cfg.laser.air_postflow_s;
                                 ImGui::SetNextItemWidth(140.0f);
                                 if (ImGui::SliderFloat("Air Post-Flow Delay (s)", &postflow, 0.0f, 5.0f, "%.2f s")) {
                                     cfg.laser.air_postflow_s = postflow;
                                     changed = true;
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("With auto air assist: the air stays on this long after the last cut.\nThe machine moves on meanwhile. GRBL-type boards wait for it at the end of a program and at M0.");
                                 }
                             }
                             ImGui::EndChild();
@@ -1446,17 +1480,13 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        ImGui::Spacing();
-
                         // -------------------------------------------------------------
                         // LASER SAFETY INTERLOCKS (4-INPUT TERMINALS)
                         // -------------------------------------------------------------
-                        ImGui::SetNextItemOpen(saved_settings.ui.header_laser_interlocks_open, ImGuiCond_Once);
-                        bool laser_safe_hdr_open = ImGui::CollapsingHeader("Laser Interlocks");
-                        if (laser_safe_hdr_open != saved_settings.ui.header_laser_interlocks_open) {
-                            saved_settings.ui.header_laser_interlocks_open = laser_safe_hdr_open;
-                            markSettingsDirty();
-                        }
+                        const bool laser_safe_hdr_open = settings_search.header(
+                            "Laser Interlocks",
+                            "safety door lid water chiller flow psu alarm fault pin input active low",
+                            saved_settings.ui.header_laser_interlocks_open, markSettingsDirty);
                         if (laser_safe_hdr_open) {
                             core::MachineConfig cfg = *controller.getConfigShared();
                             bool changed = false;
@@ -1496,7 +1526,7 @@ int main(int argc, char** argv) {
                                         }
                                         if (cfg.laser.door_interlock_pin >= 1) {
                                             bool d_sim = ((telemetry.simulated_inputs_bitmask >> (cfg.laser.door_interlock_pin - 1)) & 1U) != 0;
-                                            if (ImGui::SmallButton(d_sim ? "Close Lid" : "Open Lid")) {
+                                            if (ImGui::SmallButton(telemetry.laser_door_closed ? "Open Lid" : "Close Lid")) {
                                                 controller.setSimulatedInputPin(cfg.laser.door_interlock_pin, !d_sim);
                                             }
                                         }
@@ -1551,17 +1581,13 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    ImGui::Spacing();
-
                     // -----------------------------------------------------------------
                     // WORKSPACES / COORDINATE SYSTEMS (G54 - G59)
                     // -----------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_workspaces_open, ImGuiCond_Once);
-                    bool ws_hdr_open = ImGui::CollapsingHeader("Work Offsets");
-                    if (ws_hdr_open != saved_settings.ui.header_workspaces_open) {
-                        saved_settings.ui.header_workspaces_open = ws_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool ws_hdr_open = settings_search.header(
+                        "Work Offsets",
+                        "workspace coordinate system wcs g54 g55 g56 g57 g58 g59 zero origin fixture",
+                        saved_settings.ui.header_workspaces_open, markSettingsDirty);
                     if (ws_hdr_open) {
                         workspace_panel.render(controller, telemetry, false, [&]() {
                             saved_settings.machine.workspace_offsets_mm = controller.getWorkspaceOffsets();
@@ -1570,17 +1596,14 @@ int main(int argc, char** argv) {
                         });
                     }
 
-                    ImGui::Spacing();
-
                     // -----------------------------------------------------------------
                     // REMOTE WEBCAM MONITORING (BREAKOUTCUT — MONITORING ONLY)
                     // -----------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_camera_open, ImGuiCond_Once);
-                    bool cam_hdr_open = ImGui::CollapsingHeader("Remote View");
-                    if (cam_hdr_open != saved_settings.ui.header_camera_open) {
-                        saved_settings.ui.header_camera_open = cam_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool cam_hdr_open = settings_search.header(
+                        "Remote View",
+                        "camera webcam video stream http server port web browser phone access code password "
+                        "network remote monitoring upload estop",
+                        saved_settings.ui.header_camera_open, markSettingsDirty);
                     if (cam_hdr_open) {
                         if (camera_panel.render(controller, telemetry, nullptr, false)) {
                             saved_settings.machine = *controller.getConfigShared();
@@ -1588,17 +1611,14 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    ImGui::Spacing();
-
                     // -----------------------------------------------------------------
                     // INPUTS & OUTPUTS (PIN ASSIGNMENT)
                     // -----------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_io_open, ImGuiCond_Once);
-                    bool io_hdr_open = ImGui::CollapsingHeader("Inputs & Outputs");
-                    if (io_hdr_open != saved_settings.ui.header_io_open) {
-                        saved_settings.ui.header_io_open = io_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool io_hdr_open = settings_search.header(
+                        "Inputs & Outputs",
+                        "io pins pin assignment function relay invert polarity active low coolant flood mist "
+                        "air spindle direction custom name terminal out1 out2 out3 out4 in1",
+                        saved_settings.ui.header_io_open, markSettingsDirty);
                     if (io_hdr_open && !host_board) {
                         ui::renderNotUsedByBoardNote("The functions and polarity of the inputs and outputs", board_caps);
                     } else if (io_hdr_open) {
@@ -1612,32 +1632,35 @@ int main(int argc, char** argv) {
                     // -------------------------------------------------------------
                     // END-STOPS, HOMING & SOFT LIMITS
                     // -------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_limits_open, ImGuiCond_Once);
-                    bool limits_hdr_open = ImGui::CollapsingHeader("Limits & Homing");
-                    if (limits_hdr_open != saved_settings.ui.header_limits_open) {
-                        saved_settings.ui.header_limits_open = limits_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool limits_hdr_open = settings_search.header(
+                        "Limits & Homing",
+                        "check test verify locked square squaring gantry dual motor "
+                        "home switch switches end stop endstop estop e-stop emergency pin input active low "
+                        "invert soft limit travel min max pull off pulloff direction homing speed feed "
+                        "require homing g53 g28 g30 program start safe z lift corner corners curve curves "
+                        "tolerance rounding acceleration smoothing",
+                        saved_settings.ui.header_limits_open, markSettingsDirty);
                     if (limits_hdr_open) {
                 ui::renderLimitsHomingSection(settings_ctx);
             }
 
-                    ImGui::Spacing();
-
                     // -------------------------------------------------------------
                     // MACHINE MOTOR TUNING
                     // -------------------------------------------------------------
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_motor_open, ImGuiCond_Once);
-                    bool motor_hdr_open = ImGui::CollapsingHeader("Motors");
-                    if (motor_hdr_open != saved_settings.ui.header_motor_open) {
-                        saved_settings.ui.header_motor_open = motor_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool motor_hdr_open = settings_search.header(
+                        "Motors",
+                        "axis tuning steps per mm inch step pulse max speed velocity acceleration accel "
+                        "deceleration decel direction dir invert reverse active low polarity units metric "
+                        "imperial unit gantry dual motor slave slaved slaving a follows mach3 import migrate "
+                        "xml jog rapid calibrate calibration wizard measure distance accuracy",
+                        saved_settings.ui.header_motor_open, markSettingsDirty);
                     if (motor_hdr_open && !board_caps.app_owns_motor_tuning) {
                         ui::renderNotUsedByBoardNote("Steps per mm, speeds and accelerations", board_caps);
+                        ui::renderStepsCalibrationCard(settings_ctx); // Steps/mm is in the board: the wizard writes it there
                     } else if (motor_hdr_open) {
                 ui::renderMotorsSection(settings_ctx);
             }
+                    settings_search.renderNoMatches();
                 }
                 ImGui::EndChild(); // ##PlasmaSettingsScroll
             }

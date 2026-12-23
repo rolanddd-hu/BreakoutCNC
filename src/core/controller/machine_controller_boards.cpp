@@ -66,7 +66,7 @@ void MachineController::fillBoardLimitsLocked(MachineCheckInput::BoardLimits& b)
     b.aux_outputs = (p.flavour == board::grbl::Flavour::Grbl11 || p.flavour == board::grbl::Flavour::GenericGrbl)
                         ? 0 : static_cast<uint8_t>(std::min<int>(4, p.aux_outputs));
     if (p.flavour == board::grbl::Flavour::FluidNC) b.aux_outputs = 4; // user_outputs: not reported, not checked
-    b.rates_known = p.settings_read && p.flavour != board::grbl::Flavour::FluidNC;
+    b.rates_known = p.settings_read && p.rates_read;
     for (size_t a = 0; a < 4; ++a) {
         b.max_rate_mm_min[a] = (a < p.axis_count) ? p.max_rate_mm_min[a] : 0.0;
         double lo = 0.0, hi = 0.0;
@@ -75,6 +75,7 @@ void MachineController::fillBoardLimitsLocked(MachineCheckInput::BoardLimits& b)
         b.travel_max[a] = hi;
     }
     b.soft_limits = p.soft_limits;
+    b.laser_mode = p.laser_mode;
 }
 
 board::BoardCapabilities MachineController::getBoardCapabilitiesLocked() const {
@@ -92,7 +93,7 @@ bool MachineController::unlockBoard() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!fwReadyLocked()) return false;
     std::string err;
-    if (!fw_->unlock(&err)) {
+    if (!(fw_->alarmNeedsReset() ? fw_->startRecovery(&err) : fw_->unlock(&err))) {
         telemetry_.active_fault_message = "Unlock rejected: " + err;
         return false;
     }
@@ -117,6 +118,15 @@ bool MachineController::sendBoardConsoleLine(const std::string& line) {
     if (!realtime && s != ControllerState::Idle && s != ControllerState::EStop && s != ControllerState::ToolChangeHold) {
         telemetry_.active_fault_message = "Console commands are accepted only while the machine is idle";
         return false;
+    }
+    // $H and $HX start the board's homing cycle as well
+    std::string cmd;
+    for (char ch : line) if (!std::isspace(static_cast<unsigned char>(ch))) cmd += static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (cmd.rfind("$H", 0) == 0 && cmd.find('=') == std::string::npos && cmd.rfind("$HELP", 0) != 0) {
+        if (const std::string why = homingBlockedLocked(-1); !why.empty()) {
+            telemetry_.active_fault_message = "Homing is locked: " + why;
+            return false;
+        }
     }
     std::string err;
     if (!fw_->sendConsoleLine(line, &err)) {

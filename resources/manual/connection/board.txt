@@ -1,0 +1,25 @@
+# Choose the board
+keywords: connection board select rnr eco motion grbl grblhal fluidnc arduino esp32 controller which board supported
+
+The first step of every setup: tell the application which motion board is in the machine.
+
+image: connection_board.png
+@ 52,6,394,29 | right top 4 | Board | Opens the list. Here GRBL 1.1 is chosen.
+@ 57,40,379,24 | left top 4 | RNR Eco Motion 2.0 | USB card. The PC plans the motion.
+@ 57,64,379,24 | left | GRBL 1.1 | Arduino boards, 3018 machines.
+@ 57,88,379,24 | right | grblHAL | Newer and faster GRBL boards.
+@ 57,112,379,24 | left | FluidNC | ESP32 boards, USB or network.
+
+## What the choice changes
+
+= RNR Eco Motion 2.0 | All machine settings are in the application: *Motors*, *Limits & Homing*, *Inputs & Outputs*.
+= GRBL 1.1, grblHAL, FluidNC | The board plans the motion and stores the machine settings. The sections *Board Settings* and *Board Console* appear for them.
+
+Programs do not depend on the board: you load the same G-code. Work offsets and tool lengths always stay in the application.
+
+## Good to know
+
+- The choice is saved, together with the connection settings of each board.
+- It can only be changed while the machine stands still.
+
+see: connection/rnr, connection/serial, connection/network, connection/simulator

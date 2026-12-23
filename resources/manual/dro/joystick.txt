@@ -1,0 +1,23 @@
+# Jog with the joystick
+keywords: joystick analog stick knob drag mouse touch deflection proportional speed jog
+
+The round knobs in the jog pads are joysticks. Drag one with the mouse: the farther you pull, the faster the axis moves.
+
+image: dro_joystick.png
+@ 27,71,380,29 | left | Speed limit | Full deflection gives this speed.
+@ 118,114,200,202 | left top | The pad opens | The cross becomes a circle while you hold the knob.
+@ 32,184,60,60 | left | A knob | Works the same way, only up and down. So does Z.
+@ 236,158,52,52 | right top 62 | Knob | Drag it in any direction. X and Y move together.
+@ 288,193,120,34 | right | Speed now | Deflection in X and Y.
+@ 27,328,380,38 | right | Stop jog | Letting go of the knob also stops the machine.
+
+## How to use it
+
++ Select **CONTINUOUS HOLD**. In **STEP INCREMENT** the joysticks are off.
++ Press the knob with the left mouse button and pull it slowly away from the middle.
++ Pull farther for more speed. The arrows light up in the directions that move.
++ Let go. The knob jumps back to the middle and the axes stop.
+
+tip: For slow and exact positioning lower **Jog Speed** first. The full travel of the knob then covers a smaller speed range.
+
+see: dro/jog_continuous, dro/jog_step

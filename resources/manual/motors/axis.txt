@@ -1,0 +1,36 @@
+# Motor tuning of an axis
+keywords: steps per mm steps/mm steps per inch microstepping pitch ball screw belt pulley max speed velocity acceleration deceleration step active low dir invert direction reverse polarity stall lost steps
+
+Each axis has a card like this one. The values must match your motors, drivers and screws, or the machine moves the wrong distance.
+
+image: motors_axis.png
+@ 12,41,74,29 | left | Steps/mm | Step pulses for 1 mm of travel.
+@ 12,76,74,29 | left | Max speed | The axis never moves faster than this.
+@ 12,146,74,29 | left | Deceleration | How quickly it slows down.
+@ 12,200,130,29 | left | Step active low | Only for drivers that step on the falling edge.
+@ 90,41,62,29 | right top | - and + | Change the value. Hold `Ctrl` for bigger steps.
+@ 12,111,74,29 | right top 4 | Acceleration | How quickly it gets up to speed.
+@ 146,200,167,29 | right | Dir invert | Reverses the direction of the motor.
+
+## Work out Steps/mm
+
+= Formula | motor steps per turn x microstepping / travel per turn
+= Ball screw | 200 steps, 8 microsteps, 5 mm pitch: 200 x 8 / 5 = **320**
+= Belt | Travel per turn = teeth of the pulley x belt pitch. 20 teeth with 2 mm pitch: 40 mm, so 200 x 8 / 40 = **40**
+
+The calibration below the units card corrects the value by measuring.
+
+## Settings
+
+= Steps/mm | A wrong value gives parts of the wrong size. After a change, home the machine and set the work zero again.
+= Max Speed | Used for rapid moves and as the 100 % of the jog speed. Start low, for example 3000 mm/min.
+= Acceleration | Start low, for example 300 mm/s^2. Raise it in small steps while the motor runs clean.
+= Deceleration | Usually the same as the acceleration or a little higher.
+= Step Active Low | Leave it off unless the manual of your driver asks for it.
+= Dir Invert | Tick it when the axis moves the wrong way. You do not have to swap motor wires.
+
+tip: When a motor hums, stalls or loses its position, lower the acceleration first, then the maximum speed.
+
+note: GRBL, grblHAL and FluidNC boards keep these values themselves. With such a board this section only shows the calibration, and the values are under Settings, Board Settings.
+
+see: motors/calibration_setup, motors/gantry, motors/units

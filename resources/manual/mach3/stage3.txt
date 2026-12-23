@@ -1,0 +1,26 @@
+# Machine test 3: distance
+keywords: machine test stage 3 step calibration steps per mm measure ruler dial indicator commanded actual apply calibrated distance matches
+
+Checks that 10 mm in the application are 10 mm on the machine.
+
+image: mach3_stage3.png
+@ 27,224,119,25 | left | Axis | Choose the axis.
+@ 279,225,332,20 | right | Value now | Steps per mm in use.
+@ 27,259,54,25 | right top 4 | Test distance | Longer is more exact.
+@ 27,290,136,26 | left | Set to zero | Sets the readout of this axis to 0.
+@ 170,290,321,26 | right | Move | **The axis moves** there and back.
+@ 27,340,54,25 | left | Measured | Enter what you measured.
+@ 23,368,237,20 | left | New value | Calculated from your measurement.
+@ 272,371,162,24 | right bottom 5 | Apply | Uses the new value.
+@ 440,371,238,24 | right | It is right | Keeps the value and marks the axis as checked.
+
+## How to do it
+
++ Hold a ruler or a dial indicator to the axis and press **Zero Axis DRO Here**.
++ Press **Move +Test Distance** and measure.
++ Right? Press **Distance Matches Exactly**. Not right? Enter what you measured and press **Apply Calibrated Steps**.
++ Repeat it for each axis.
+
+tip: For an exact result later use **Steps/mm Calibration** in the section *Motors*. It takes the play of the screw into account.
+
+see: mach3/stage4, motors/calibration_setup

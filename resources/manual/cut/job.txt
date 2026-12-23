@@ -1,0 +1,36 @@
+# Cut a part with plasma
+keywords: plasma job workflow cut part steps sheetcam pierce first cut dry run water table
+
+From the sheet to the finished part, step by step.
+
+## Before the first part
+
+- Outputs: **Torch on (M3)** is on the output that is connected to the plasma source.
+- Inputs: **Arc OK**, **THC up**, **THC down** and the height sensor react in the strip at the bottom.
+- The E-stop also switches off the plasma source.
+
+## Every part
+
++ Put the sheet on the table and connect the work clamp to it.
++ **HOME ALL**, then **Load File**.
++ Jog the torch to the corner where the part should begin. Press **Zero X** and **Zero Y**.
++ Press **Floating-Head Z Touch-Off** in the section *Torch*. Z 0 is now the surface of the sheet.
++ Tick **Dry-Run Mode** and press **CYCLE START**. Does the part fit on the sheet?
++ Untick **Dry-Run Mode**.
++ Switch on compressed air, extraction or water. Put on the eye protection.
++ Press **CYCLE START**.
+
+## The program
+
+= M3 / M5 | Torch on and off
+= G4 P... after M3 | Pierce delay in seconds
+= G0 Z before M3 | Pierce height, usually 3 to 4 mm
+= G1 Z after G4 | Cutting height, usually 1.5 mm
+
+SheetCam and similar programs write this by themselves with a post processor for Mach3 plasma.
+
+## Stopped in the middle
+
+After a **FEED HOLD**, or when you start in the middle with **Set Next Line**, the torch fires again at that point and waits for the pierce delay. Choose the start of a contour where you can: a pierce in the middle of a cut leaves a mark.
+
+see: cut/torch, cut/ihs, program/run

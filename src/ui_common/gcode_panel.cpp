@@ -1,4 +1,5 @@
 #include "ui_common/gcode_panel.h"
+#include "ui_common/manual_window.h"
 #include "core/util/utf8_path.h"
 #include "ui_common/theme.h"
 #include "ui_common/app_window.h"
@@ -28,8 +29,7 @@ void GCodeProgramPanel::render(
     const auto program = controller.getProgram(); // Snapshot stays valid even if a new file is loaded meanwhile
     const auto& gcode_lines = program->lines;
     updateLineNumberCache(gcode_lines);
-    const bool is_running = (telemetry.state == core::ControllerState::RunningGCode ||
-                             telemetry.state == core::ControllerState::DwellPierce);
+    const bool is_running = telemetry.jobRunning();
 
     if (selected_line_ >= gcode_lines.size() && !gcode_lines.empty()) {
         selected_line_ = 0;
@@ -58,8 +58,7 @@ void GCodeProgramPanel::render(
             if (std::filesystem::exists(util::pathFromUtf8(active_file_path_), ec)) {
                 auto cur_time = std::filesystem::last_write_time(util::pathFromUtf8(active_file_path_), ec);
                 if (!ec && cur_time != last_file_write_time_) {
-                    const bool is_cutting = (telemetry.state == core::ControllerState::RunningGCode ||
-                                             telemetry.state == core::ControllerState::DwellPierce);
+                    const bool is_cutting = telemetry.jobRunning();
                     if (!is_cutting) {
                         // Re-read and parsed on the worker; an empty (half-saved) file fails to load and leaves
                         // the current program in place
@@ -503,24 +502,48 @@ void GCodeProgramPanel::render(
     ImGui::SameLine();
     ImGui::BeginDisabled(is_estop);
     ImGui::SetNextItemWidth(mdi_input_w);
+    // Enter opens the field when nothing else uses the keyboard. Enter in the field sends the command and leaves the
+    // field, so the jog keys work right away; a refused command stays in the field to be corrected.
+    ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsKeyDown(ImGuiKey_Enter) && !ImGui::IsKeyDown(ImGuiKey_KeypadEnter)) mdi_enter_held_ = false;
+    const bool enter_pressed = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+    if (enter_pressed && !is_estop && !io.WantTextInput && !ManualWindow::hasKeyboard() && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper &&
+        !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        mdi_focus_      = true;
+        mdi_enter_held_ = true;
+    }
+    if (mdi_focus_) {
+        mdi_focus_ = false;
+        ImGui::SetKeyboardFocusHere();
+    }
+    // The key repeat of a held Enter neither sends nor closes the field
+    const bool keep_active_before = io.ConfigInputTextEnterKeepActive;
+    io.ConfigInputTextEnterKeepActive = mdi_enter_held_;
     bool send_mdi = ImGui::InputTextWithHint(
         "##MdiInput",
         "Enter manual G-Code",
         mdi_input_buf_,
         sizeof(mdi_input_buf_),
-        ImGuiInputTextFlags_EnterReturnsTrue);
-    if (!show_status && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", last_txt.c_str());
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+        &GCodeProgramPanel::mdiInputCallback, this);
+    io.ConfigInputTextEnterKeepActive = keep_active_before;
+    if (send_mdi && mdi_enter_held_) send_mdi = false;
+    else if (send_mdi) mdi_enter_held_ = true;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !ImGui::IsItemActive()) {
+        ImGui::SetTooltip("%s%sEnter: type a command, Enter again: send it\nUp / Down: previous / next command",
+                          show_status ? "" : last_txt.c_str(), show_status ? "" : "\n");
     }
     ImGui::SameLine();
     if (ImGui::Button(send_lbl, ImVec2(btnW(send_lbl), row_h))) {
         send_mdi = true;
     }
     if (send_mdi && mdi_input_buf_[0] != '\0' && !is_estop) {
+        mdi_history_.add(mdi_input_buf_);
         if (controller.executeMdiCommand(mdi_input_buf_)) {
             mdi_input_buf_[0] = '\0';
+        } else {
+            mdi_focus_ = true;
         }
-        ImGui::SetKeyboardFocusHere(-1);
     }
     ImGui::EndDisabled();
     if (show_status) {
@@ -536,6 +559,22 @@ void GCodeProgramPanel::render(
     // Spindle Start Warning Modal (prompted when cycle start is hit while cycle is stopped and spindle is off)
     renderSpindleModal(controller, telemetry);
     renderMismatchModal();
+}
+
+int GCodeProgramPanel::mdiInputCallback(ImGuiInputTextCallbackData* data) {
+    auto& self = *static_cast<GCodeProgramPanel*>(data->UserData);
+    auto replaceText = [data](const std::string& text) {
+        data->DeleteChars(0, data->BufTextLen);
+        data->InsertChars(0, text.c_str());
+    };
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
+        std::optional<std::string> text;
+        const std::string current(data->Buf, static_cast<size_t>(data->BufTextLen));
+        if (data->EventKey == ImGuiKey_UpArrow) text = self.mdi_history_.previous(current);
+        else if (data->EventKey == ImGuiKey_DownArrow) text = self.mdi_history_.next();
+        if (text) replaceText(*text);
+    }
+    return 0;
 }
 
 void GCodeProgramPanel::render(
@@ -682,8 +721,7 @@ void GCodeProgramPanel::triggerCycleStart(
     core::IMotionController& controller,
     const core::TelemetrySnapshot& telemetry)
 {
-    const bool is_running = (telemetry.state == core::ControllerState::RunningGCode ||
-                             telemetry.state == core::ControllerState::DwellPierce);
+    const bool is_running = telemetry.jobRunning();
     const bool is_tool_change = (telemetry.state == core::ControllerState::ToolChangeHold ||
                                  telemetry.pending_tool_number > 0);
     const bool is_start_from_beginning = (telemetry.active_gcode_line_index == 0);
@@ -738,8 +776,7 @@ void GCodeProgramPanel::renderCycleControlGrid(
 {
     const auto program = controller.getProgram(); // Snapshot stays valid even if a new file is loaded meanwhile
     const auto& gcode_lines = program->lines;
-    const bool is_running = (telemetry.state == core::ControllerState::RunningGCode ||
-                             telemetry.state == core::ControllerState::DwellPierce);
+    const bool is_running = telemetry.jobRunning();
     const bool is_estop = (telemetry.state == core::ControllerState::EStop);
     const bool is_tool_change = (telemetry.state == core::ControllerState::ToolChangeHold ||
                                  telemetry.pending_tool_number > 0);

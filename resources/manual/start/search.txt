@@ -1,0 +1,25 @@
+# Settings column and search
+keywords: search settings find filter clear section header open close collapse column right
+
+All settings are in the right column. A click on a title opens or closes a section. With the search field you do not need to know where a setting is.
+
+image: start_search.png
+@ 0,0,381,30 | left | Search field | Type a few letters of what you look for.
+@ 4,51,428,29 | left top 4 | Section found | Sections without a match disappear.
+@ 388,0,62,29 | right | Clear | Empties the search. All sections come back as they were.
+
+## How the search works
+
+- It also finds words that are not in the title: `baud` finds *Connection*, `steps` finds *Motors*.
+- With several words, all of them must match.
+- Up to three sections open by themselves. With more, only the titles are listed: click the one you want.
+- On GRBL-family boards it also searches the settings stored in the board, by name or by number, for example `$110`.
+
+## Good to know
+
+- Every change is saved by itself, in a file next to the application. There is no save button.
+- Hover over a setting to read more about it. Not every setting has a tooltip.
+- Drag a slider with the mouse, or hold `Ctrl` and click it to type a number.
+- With inches selected under *Motors*, lengths and speeds are in inches everywhere.
+
+see: start/window, start/first_setup, motors/units

@@ -71,16 +71,16 @@ example by a power cut while saving.
 | **Left: position readout and jog** | Work and machine position (MPos) for each axis, Zero / Home buttons, jog pad, cycle buttons |
 | **Middle top: toolpath view** | 2D / 3D preview of the program; completed, active and remaining moves in different colors |
 | **Middle bottom: program** | G-code listing, Load File, MDI (type single G-code commands), Lua scripts and macros |
-| **Right: settings** | Collapsible sections for spindle, connection, tools, probing, work offsets, camera, inputs and outputs, limits and motors |
+| **Right: settings** | Collapsible sections for spindle, connection, tools, probing, work offsets, camera, inputs and outputs, limits and motors, with a search field on top |
 | **Bottom strip** | Every output and input with its function (click inputs to simulate them in the simulator), Diagnostics |
 
 When GitHub has a newer release, the title bar shows **New version: x.y** next to the app name. The app checks once at
 startup; without an internet connection it shows nothing and works as usual. Nothing is downloaded or installed
 automatically: get the new version from the [releases page](https://github.com/rolanddd-hu/BreakoutCNC/releases).
 
-Title bar: **FULL / MINIMAL** switches to a simplified layout for running jobs; the icons on the right choose the color
-theme (sun: light themes, moon: dark themes), toggle full screen (also F11), minimize, maximize and close. Clicking the
-sun or moon switches to the last theme used in that group; clicking it again goes to the group's next theme. The active
+Title bar: **FULL / MINIMAL** switches to a simplified layout for running jobs; the icons on the right open the user
+manual (**?**, also F1), choose the color theme (sun: light themes, moon: dark themes), toggle full
+screen (also F11), minimize, maximize and close. Clicking the sun or moon switches to the last theme used in that group; clicking it again goes to the group's next theme. The active
 group's icon is underlined and its tooltip names the current theme:
 
 | Dark themes (moon) | Light themes (sun) |
@@ -97,10 +97,23 @@ Keyboard:
 | **Esc** | E-stop while the machine moves or a job is paused, whatever has keyboard focus. At rest, Esc first closes an open dropdown or leaves a text field |
 | Arrow keys | Jog X / Y |
 | Page Up / Page Down | Jog Z |
+| **Shift** + a jog key | Jog at the maximum speed of the axis (rapid) instead of the *Jog Speed* setting |
 | Home / End | Jog A+ / A- (BreakoutMill, when A is not slaved to another axis) |
 | Ctrl (Cmd on macOS) + arrow / Page / Home / End key | One step of the *Step Increment* size, also in continuous mode |
+| **Enter** | Puts the cursor in the MDI field, when no other field or dialog is in use. Enter again sends the command and leaves the field |
+| Up / Down in the MDI field | Previous / next MDI command |
+| F1 | Opens and closes the user manual in the application (not while a dialog is open). It describes every panel and setting with labelled screenshots and has a search field |
 | F11 | Full screen |
 | F12 | Performance overlay (frame times, USB timing) |
+
+The jog keys do nothing while a text or number field or the user manual has the keyboard. A key that was already down when the field lost
+it must be released and pressed again before it jogs.
+
+**Searching the settings.** Type a few letters into **Search settings** on top of the settings column: only the sections
+with a matching setting stay, also when the word is not in the title (`baud` finds *Connection*, `steps` finds *Motors*).
+With several words, all of them must match. Up to three sections open by themselves; more stay a list of titles to click.
+On GRBL-family boards the board's own settings are searched too, by name or number (`$110`), and only the ones found are
+listed. **Clear** brings back every section as it was.
 
 ### Position readout and jog
 
@@ -109,18 +122,22 @@ Keyboard:
 - Each axis shows the **work position** (large, relative to the active work offset), the **machine position** (MPos)
   and the current speed.
 - **Zero X / Y / Z / A** sets the work zero of that axis at the current position (in the active work offset, G54 by
-  default). **ZERO ALL** does all axes.
+  default). **ZERO ALL** does all axes. The second motor of a gantry is zeroed with its axis.
 - **H** homes one axis, **HOME ALL** homes Z, then Y, then X with the built-in homing cycle. With **Home script**
   ticked (Scripts & Macros, Hooks), HOME ALL runs `scripts/mill/home_all.lua` (BreakoutCut:
   `scripts/cut/home_all.lua`) instead; the H buttons always use the built-in cycle.
 - **GO TO ZERO** moves to the work zero, **PROBE Z** opens the Z touch-off dialog.
 - **Jog:** *Continuous Hold* moves while a button or key is held, *Step Increment* moves a fixed distance per press.
-  **Jog Speed** scales the jog feed. Several axes can be jogged at once from the keyboard. In continuous mode, hold
+  **Jog Speed** sets the speed of continuous jogs in % of the maximum speed of each axis (*Motors*, or `$110`-`$113` on
+  GRBL-family boards); it is saved. Hold **Shift** with a jog key to move at the maximum speed. Shift can be pressed or
+  released during the jog: the axis speeds up or slows down with its normal acceleration and stops when the jog key is
+  released. Several axes can be jogged at once from the keyboard. In continuous mode, hold
   **Ctrl** (**Cmd** on macOS) and each arrow / Page Up / Page Down press moves one step of the step increment size
   instead, like in Mach3.
 - **A axis (rotary):** in BreakoutMill, when A is an independent axis (*Dual-Motor Gantry* set to *None*), an **A**
   pad appears to the left of the X/Y pad and **Home / End** jog A+ / A-. A moves in degrees: the step buttons give 0.01 / 0.1 / 1 /
-  10 degrees (0.001 to 1 degree in inch mode). When A follows another axis it has no jog controls of its own.
+  10 degrees (0.001 to 1 degree in inch mode). When A follows another axis it has no
+  readout and no jog controls of its own: its position and zero are always those of that axis.
 - **Limit Override** (only shown during a limit alarm) lets you jog off a triggered limit switch.
 - **CYCLE START / EMERGENCY STOP** (or **RESET E-STOP** while in E-stop) at the bottom.
 
@@ -130,6 +147,8 @@ Keyboard:
 
 - **Mouse:** wheel = zoom, left or middle drag = pan, right drag = rotate (3D view).
 - **Fit View** fits the program, **View: 2D / 3D** switches the projection, **Reset View** returns to the default angle.
+- In the 2D view, a dashed horizontal and a vertical line through the tool position run from edge to edge, to line the tool up
+  with the program and the grid.
 - **Rapids (G0)** and **Pierce Points** show or hide rapid moves and pierce / plunge points.
 - **Follow Endmill / Torch / Laser** keeps the tool in the middle of the view.
 - **Detail** sets the drawing tolerance (0.5–4 px). Lower values are more exact, higher values faster on slow PCs.
@@ -167,8 +186,12 @@ Keyboard:
   that N number; a plain `64000` looks for it as an N number first, then as a line number in the file. It does not
   change the next line: press **Set Next Line** for that. Not available while a job is running.
 - **MDI G-Code**: type a command (for example `G0 X0 Y0` or `G91 G1 Z-1 F100`) and press **Send MDI**. The
-  [G-code reference](GCODE_REFERENCE.md) lists the supported codes.
-- **STOP / REWIND** stops the job and goes back to line 1, **FEED HOLD** pauses with a controlled stop.
+  [G-code reference](GCODE_REFERENCE.md) lists the supported codes. Without the mouse: **Enter**, type the command,
+  **Enter**. The field is then left, so the jog keys work right away; a refused command stays in the field to be
+  corrected, and Enter in an empty field just leaves it. **Up** / **Down** in the field bring back the
+  commands sent since the application was started.
+- **STOP / REWIND** stops the job and stays on the line it reached; pressed again it goes back to line 1. **FEED HOLD**
+  pauses with a controlled stop.
 
 ## 4. Try it in the simulator
 
@@ -252,7 +275,8 @@ positions match.
 **Board Settings** (appears for these boards) lists the firmware's settings with descriptions. Edit values, then
 **Write all changes**; a value the board refuses shows the reason next to it. **Backup** saves all values to a text
 file next to the application; **Restore...** loads such a file and lists the differences before writing them. On
-FluidNC the panel shows the configuration tree; many of those values only take effect after the board restarts.
+FluidNC the panel shows the configuration tree. Changes there work at once but are lost when the board restarts: to keep
+them, put them into the configuration file on the board. Pins can only be changed in that file.
 
 **Plasma on grblHAL.** A grblHAL board built with the plasma plugin (`$350` set to a mode other than 0) runs torch
 height control on the board: after `M3` it waits for Arc OK (with its own timeout and retries), and during the cut it
@@ -285,6 +309,26 @@ custom outputs the board does not have. These are warnings: the job can still be
 Nothing is sent to a real board or VFD, and the normal settings file is not touched. In BreakoutCut the emulated
 grblHAL board has the plasma plugin, so board THC can be tried as well.
 
+The **Emulated Board** window (click its arrow to open it) stands in for the switches on the machine. Tick a limit
+switch to press it: this is how the *End Stop Check* is done in this mode, and homing works after it. With **Hard limits**
+ticked, a pressed switch raises the alarm a real board would. The window also has the probe, door, E-stop and motor fault
+inputs, the feed hold and cycle start buttons, and faults: a homing cycle that fails, any alarm, a refused line, lines
+that stay unread, a board that stops answering, restarts or hangs while it stops (grblHAL). The emulator follows the firmware's rules, but it is no
+proof for a real board: do the first runs there without a tool, with a hand on the E-stop.
+
+**Alarms.** After a limit alarm (and on grblHAL after its E-stop or motor fault input) release the switch, then press
+**RESET E-STOP**: the app resets and unlocks the board. If you reset with a limit switch still pressed, the app warns you:
+the board does not stop at that switch again until it was released, **not even when you jog further into it**. Jog slowly
+away from it, or move the axis off by hand with the power off. **Stop** during homing also resets the board; home the machine again.
+
+**grblHAL and homing.** grblHAL forgets at every reset which axes are homed, also after a normal **Stop** and after RESET
+E-STOP. The axes then show as not homed, and the board does not check its travel limits until you home again; the position
+itself is kept when the machine stood still. When the board is set to need homing after switching on (`$22`), or a limit
+switch is held, RESET E-STOP enables the machine with the message to press **HOME ALL**; until then it accepts nothing else.
+
+**Very low acceleration.** With `$120`-`$123` near grblHAL's default of 10 mm/s², a board can hang while it stops a jog or a
+feed hold. The app notices this and resets it (spindle and coolant go off). Set the accelerations of your machine.
+
 **Safety.** The **EMERGENCY STOP** button resets the board at once. If the machine was moving, the board loses its
 position and must be homed again. If the USB cable or network is lost during a job, the board finishes what it has
 buffered (a few moves) and stops with the spindle still on: the hardwired E-stop is the safety device.
@@ -299,12 +343,25 @@ buffered (a few moves) and stops with the spindle still on: the hardwired E-stop
 - **Steps/mm** for each axis: `motor steps per revolution × microstepping ÷ travel per revolution`. Example: a
   200-step motor, 8× microstepping on the driver, 5 mm ball screw → `200 × 8 ÷ 5 = 320` steps/mm. For a belt:
   travel per revolution = pulley teeth × belt pitch.
+- **Steps/mm Calibration:** a wizard that corrects the value by measuring.
+  1. Choose the axis, the direction and the distance. Take the longest distance you can measure well.
+  2. The axis first moves 2 mm in the test direction, so that play in the screw or belt does not count.
+  3. Mark the position, or set a dial gauge or caliper to zero, and start the measured move. **STOP** ends it at any time.
+  4. Enter how far the axis really went. The wizard shows the new Steps/mm and the change in percent, and warns when it
+     looks like a wrong microstepping setting or mixed-up millimetres and inches. **SAVE** stores it.
+  5. **TEST AGAIN** checks the result, **MOVE BACK** returns to the start, **UNDO** restores the old value.
+
+  Afterwards home the machine and set zero again: both were made with the old scale. With a dual-motor gantry the A motor
+  gets the value of its master axis. On GRBL, grblHAL and FluidNC boards the wizard reads and writes the board's own
+  setting; on FluidNC also put the value into the configuration file, or it is lost when the board restarts.
 - **Max Speed** and **Acceleration / Deceleration:** start low (for example 3000 mm/min and 300 mm/s²) and raise them
   once everything works. If a motor stalls or loses steps, lower them again.
 - **Step Active Low / Dir Invert:** if an axis moves the wrong way, tick **Dir Invert** for it. Step Active Low is
   only needed for drivers that step on the falling edge.
 - **Gantry (dual motor):** at the bottom of this section the A output can follow X, Y or Z, for a second motor on
-  that axis (a dual-motor gantry or a Z axis with two screws). It then copies every step of its master axis.
+  that axis (a dual-motor gantry or a Z axis with two screws). It then copies every step of its master axis
+  and has its position, zero and homed state; it cannot be zeroed, homed or jogged on its own. The gantry moves at most
+  at the lower **Max Speed** of the two motors, so give A the same values as its master axis.
 
 ### 5.3 E-stop, limits and homing
 
@@ -314,6 +371,16 @@ buffered (a few moves) and stops with the spindle still on: the hardwired E-stop
 
 - **E-Stop Pin:** the board input of your E-stop button (0 = none). The hardwired E-stop should still cut the driver
   power directly; this input lets the software know about it.
+- **End Stop Check:** homing is locked until every home and limit switch that is set up was checked once. Press **START
+  END STOP CHECK** and follow the prompts: press the named switch by hand, then release it. The machine is put in E-stop
+  first, so nothing can move. A switch counts only when its own input, and no other, goes on and off again: a broken
+  wire, a wrong **Active Low** or two swapped switches are found here and not by a moving machine.
+  - Switches that share one input (wired in series) are asked for one by one.
+  - The result is saved. A changed pin or polarity must be checked again; **CHECK AGAIN** repeats the whole check, for
+    example after work on the machine.
+  - It also locks the H buttons, `cnc.home()` in scripts, and `$H` in the *Board Console*. The simulator needs no check.
+  - On GRBL-family boards the limit switches of X, Y and Z are checked (and A when the board homes it, grblHAL
+    `$44`-`$47`). The result belongs to the limit polarity `$5` (FluidNC: to the limit pins in its configuration).
 - **Home Pin / Limit- Pin / Limit+ Pin** for each axis: board inputs IN1–IN12, 0 = not used. One switch can be used
   as both home and limit.
 - **Active Low:** tick it for normally-closed (NC) switches wired to GND / COM, which trigger when the circuit opens.
@@ -323,6 +390,13 @@ buffered (a few moves) and stops with the spindle still on: the hardwired E-stop
 - **Home Dir (-):** home towards the negative end (ticked) or the positive end.
 - **Home Pull-Off:** how far the axis backs off the switch after homing. **Homing Speed:** keep it slow enough to
   stop safely when the switch triggers.
+- **Square the gantry when homing** (RNR board, shown when *Dual-Motor Gantry* is set; off by default): needs a home
+  switch at each side of the gantry, on two different inputs. Set the **Home Pin** of the axis to the switch at its own
+  motor and the **A Home Pin** to the switch at the A motor. Homing then seeks with both motors, backs off, approaches
+  the switches slowly, and lets the motor that has not reached its switch yet move on alone until it does. The gantry is
+  as square as the two switches are placed: move one of them to correct a remaining error. **Max Correction** is how far
+  one motor may move alone; beyond it the motor returns to where it was and homing stops with a message, for example
+  when a switch or its cable is broken. With the setting off, both motors stop at the axis' home switch.
 - **Enable Soft Limits** with **Min / Max** in machine coordinates: moves outside are refused before the job starts
   (only after the axis is homed).
 - **Require homing for G53 / G28 / G30** (on by default): programs that move in machine coordinates are refused until
@@ -508,7 +582,7 @@ BreakoutCNC also accepts common Mach3 script calls (`Code`, `GetDRO`, `SetDRO`, 
    override change it live.
 5. Press **CYCLE START**. During the job:
    - **FEED HOLD** pauses; **CYCLE START** continues.
-   - **STOP / REWIND** ends the job and goes back to line 1.
+   - **STOP / REWIND** ends the job; pressed again it goes back to line 1.
    - Feed override changes the speed live.
    - At a tool change (M6) the job waits; change the tool, touch off if needed, then **RESUME CYCLE (M6)**.
 6. To restart in the middle, select a line, press **Set Next Line**, then **CYCLE START**. If the spindle is off you
@@ -524,7 +598,9 @@ The *Progress* and *Elapsed* readouts in the toolpath view show how far the job 
 
 - **PROBE Z:** touch off Z on the plate (the plate thickness is subtracted).
 - **OUTSIDE / INSIDE / CENTER:** find edges and corners, the center of a bore, a boss, a slot or a web. Enter the
-  approximate sizes so the routine knows how far to move.
+  approximate sizes so the routine knows how far to move. For an outside corner, start beside the workpiece, at most **XY
+  Clearance** (*Probe Settings*) from the corner: the probe touches the side, drives around the corner and touches the
+  other edge. Keep the way around the corner free of clamps.
 - **SURFACE:** probes a grid over the workpiece (for example a warped board for engraving or PCB milling) and warps
   the toolpath to follow the measured surface. Choose the area (or **Fit to G-Code Bounds**), the number of points
   and the smoothing, then **START SURFACE PROBING**. The compensation can be cleared again.
@@ -546,7 +622,27 @@ built-in demo program follows the mode.
 - *Torch Height Control:* real-time Z tracking from the THC's up / down signals, **Wait Arc OK** (motion waits
   for the arc-OK input after firing), anti-dive at corners, THC speed and Z limits. The **Sim Test** buttons simulate
   arc OK and up / down in the simulator.
-- *Initial Height Sensing:* initial height sensing before each pierce.
+- *Initial Height Sensing:* the probe input (ohmic or floating-head switch) and the **Floating Head Switch Offset**.
+  **Floating-Head Z Touch-Off** (*Torch*) lowers the torch until the switch trips, sets work Z 0 at the sheet surface and
+  goes to Z 3.8 mm. It moves at **IHS Search Speed**.
+  - With a floating head the switch trips only after the tip has touched the sheet and Z has moved on. Enter that travel
+    as **Floating Head Switch Offset**; at 0 (the default, right for ohmic sensing) the torch ends up too low.
+  - To measure it: jog down until the tip just touches, press **Zero Z**, then jog down in 0.1 mm steps until the panel
+    shows *Probe: contact*. Work Z without its minus sign is the travel.
+  - **PROBE Z** is for a touch plate and does not use this offset.
+  - **Touch off before each pierce** (off by default) does this in a running program, each time before the torch starts:
+    the head goes down until the switch trips, work Z 0 is set to the sheet there, the torch goes up to the height at
+    which the program pierces and only then fires. It works with and without THC, on RNR and GRBL-family boards.
+    - The program must move to a pierce height above Z 0 before `M3` and must have Z 0 at the sheet surface. Otherwise
+      Cycle Start is refused.
+    - **Search Below Sheet** is how much lower than the last height the sheet may be. If the switch has not tripped by
+      then, or is already active before the search, the job pauses and the torch does not fire. **CYCLE START** tries
+      again, **STOP** ends the job. Keep it small: with a broken sensor the head is pushed down this far.
+    - Before the first job, press **Floating-Head Z Touch-Off** once, so that Z 0 is about right.
+    - Not done in dry run, nor when you continue after a feed hold in the middle of a cut. It cannot be used together
+      with a surface height map.
+- Starting in the middle of a program (**Set Next Line**) or continuing after a hold: the torch stays off until it is at the
+  point where the program has it on, then it fires there and waits for the pierce delay.
 
 Plasma programs from SheetCam and similar CAM programs use M3 / M5 to fire the torch and G4 for the pierce delay.
 
@@ -561,8 +657,12 @@ Plasma programs from SheetCam and similar CAM programs use M3 / M5 to fire the t
   cuts at full power. The program check warns about S values above the 100 % value.
 - *Laser Alignment & Framing:* **FRAME JOB BOUNDING BOX** traces the job outline, so you can position the
   material: with a low-power beam, the red-dot pointer (OUT2), both, or motion only. **FIRE TEST PULSE** gives a short
-  pulse (duration and power set above it) for focusing.
-- *Air Assist & Exhaust:* air assist (automatic with the laser, with pre- and post-flow), exhaust fan.
+  pulse (duration and power set above it) for focusing. **Zero Work Coordinates to Red Dot** sets X0 Y0 where the red dot
+  is; enter the offset from the dot to the beam first.
+- *Air Assist & Exhaust:* air assist (automatic with the laser: the air comes on **Air Pre-Flow Delay** before the beam and
+  stays on for **Air Post-Flow Delay** after it), exhaust fan.
+- Starting in the middle of a program (**Set Next Line**) or continuing after a hold: the beam stays off until the head is at the
+  point where the program has it on.
 - *Laser Interlocks:* the laser only fires when the chiller flow (IN2 by default), the door / lid (IN3) and
   the laser PSU fault input (IN4) are all OK. Set an input to 0 to disable that interlock. In the simulator, click
   IN2 and IN3 in the bottom strip to close them.
@@ -607,10 +707,11 @@ stream it together with the job state and a remote E-stop. Open the **URL** show
 | Problem | What to check |
 |---|---|
 | Nothing moves, "E-STOP" shown | Press **RESET E-STOP**. If it does not reset, an E-stop or limit input is active (see the bottom strip and the message). |
+| HOME buttons greyed out, "Homing is locked" | Run the *End Stop Check* in *Limits & Homing*: every home and limit switch must be checked once, and again after its pin or polarity changed. |
 | Program refused: "uses machine coordinates … not homed" | Home the machine, or untick *Require homing* on machines without home switches. |
 | An input shows as active while nothing is pressed | Wrong polarity: toggle its **Active Low** box (or use *Invert Polarity* in the machine test). |
 | An axis moves the wrong way | Tick **Dir Invert** for that axis in *Motors*. |
-| Wrong distance | Check steps/mm (and the driver's microstepping switches); use stage 3 of the machine test. |
+| Wrong distance | Check steps/mm (and the driver's microstepping switches); use **Steps/mm Calibration** in *Motors*. |
 | "G43 tool length offsets are ignored" warning | Choose a **Tool Length Mode** (section 5.6). |
 | Board not found on Linux | Add the udev rule from the README, unplug and replug the board. |
 | macOS: "app is damaged / cannot be opened" | Run `xattr -dr com.apple.quarantine <folder>` once. |

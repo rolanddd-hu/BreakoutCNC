@@ -1,0 +1,30 @@
+# Laser Interlocks
+keywords: laser interlock chiller flow water lid door open psu fault alarm safety blocked no flow active low sim test
+
+Three inputs guard the laser: cooling, lid and power supply. **0** switches the monitoring of an input off.
+
+image: laser_interlocks.png
+@ 23,46,68,23 | left top 4 | Cooling | Green: the water flows.
+@ 89,46,60,23 | right top 4 | Lid | Orange: open. The laser does not fire.
+@ 148,46,69,23 | right top 12 | Power supply | Green: no fault.
+@ 89,72,165,17 | left bottom 4 | Test buttons | Only in the simulator.
+@ 18,119,336,29 | right | Chiller input | On while the water flows.
+@ 18,154,100,29 | left | Active low | Ticked: turned round, on becomes off.
+@ 18,189,284,29 | left | Lid input | On while the lid is closed.
+@ 18,224,265,29 | right bottom 4 | Fault input | On when the power supply reports a fault.
+
+## What happens
+
+= No water flow | While the laser fires or a program runs: E-stop
+= Lid opened | The beam goes off at once and the program pauses. Close the lid and press **CYCLE START**.
+= Fault of the power supply | E-stop, also at rest
+
+Framing with the beam and the test pulse do not start either while one of the three is not fine.
+
+## A diode laser without chiller and lid switch
+
+Set the inputs you do not have to **0**. Otherwise the laser never fires.
+
+warning: The software is not a safety switch. The lid switch of an enclosed laser must also cut the laser directly, by hardware.
+
+see: io/inputs, laser/power, start/status

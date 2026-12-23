@@ -69,6 +69,13 @@ board acknowledges a slice once it is buffered, so the core also paces slices in
 `max_slices_in_flight` slices (75 ms) of motion ahead of what the board can have run. `configure` is sent again
 after `clearEmergencyStop`.
 
+A run also ends at a probe contact or home switch (the board stops by itself) and with `cancelMotion`. Slices sent
+outside a run are acknowledged and dropped, so **every** move after a stop starts with `beginJog`, `armProbe` or
+`armHomeSwitchStop`; without it the machine stands still while the commanded position moves on. During a probe move the
+core compares the step counters with what it has sent: a board that has stopped without showing the probe input has seen a
+contact too short for a status report (its latched position tells), or the probe move fails with a message.
+`RnrLikeBoard` in `tests/regression_tests.cpp` behaves this way.
+
 Rules a driver must follow:
 
 - **Safety first.** `emergencyStop()` must stop motion at once and must work even if the board is in an
@@ -119,6 +126,10 @@ plus a registry entry; another protocol (Marlin, g2core) would be a second proto
   App machine position = firmware machine position + machine shift (used when the machine has no home switches).
 - **Sync points**: at M6, M0 / M1 and (with the Huanyang VFD driven by the app) spindle changes, the streamer sends
   `G4P0`, waits until the board is idle and hands control to the core.
+- **Program end and stops**: `queueJobEnd` sends `M5` (and `M9` after M2 / M30) once the board is idle, at M0 / M1 and tool changes as
+  well. Laser air with auto air assist: `job_air_left_s_` is the post-flow still to come. Cutting moves set it, other moves
+  take off the shortest time the board can need for them (`$110`-`$113`, feed override up to 200 %; not counted when the
+  axis speeds are not known). `M9` goes before the first move after it; the rest is a `G4` at the end or at a stop.
 - **Which line runs**: a path tracker follows the reported position along the sent moves (or `Ln:` where the board
   reports line numbers).
 - **Threading**: everything runs on the core worker tick under the core lock, except the protocol's reader thread

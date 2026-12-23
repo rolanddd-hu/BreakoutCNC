@@ -694,6 +694,13 @@ int l_cnc_reset_estop(lua_State* L) {
         return 1;
     }
     bool ok = ctx->controller->resetFromEStop();
+    // After a limit alarm a GRBL-family board is reset first, which takes a moment: the machine is enabled after that
+    if (ok && ctx->controller->getTelemetry().active_fault_message == core::kResettingBoardMessage) {
+        for (int i = 0; i < 1000 && ctx->controller->getTelemetry().active_fault_message == core::kResettingBoardMessage; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ok = ctx->controller->getTelemetry().state != core::ControllerState::EStop;
+    }
     lua_pushboolean(L, ok);
     return 1;
 }

@@ -1,0 +1,20 @@
+# The built-in Lua guide
+keywords: lua guide help scripting language api reference cnc functions examples dialogs mach3 scripts safety tutorial learn
+
+The round **i** button in the title of *Scripts & Macros* opens a guide for writing scripts, with examples you can copy.
+
+image: program_lua_guide.png
+@ 11,82,59,20 | left | Start here | What a script can do and how it runs.
+@ 82,82,45,20 | left top 4 | Dialogs | Ask the operator for a value or a decision.
+@ 141,82,99,20 | left top 10 | Machine examples | Complete scripts to adapt.
+@ 254,82,89,20 | right bottom 5 | Hooks and macros | Tool change, homing, own M codes.
+@ 357,82,77,20 | right top 10 | API reference | Every `cnc.` function, with a search field.
+@ 448,82,77,20 | right top 4 | Mach3 scripts | How to translate old macros.
+@ 539,82,39,20 | right | Safety | What a script must never do.
+@ 791,625,86,27 | right | Close | Back to the program.
+
+## A very short script
+
+`cnc.gcode("G0 X0 Y0")` moves to the work zero, `cnc.wait_idle()` waits until the machine has arrived and `print("Done")` writes into the log. Type one of them into **Lua MDI** and press **Run** to try it.
+
+see: program/scripts, program/macro_button

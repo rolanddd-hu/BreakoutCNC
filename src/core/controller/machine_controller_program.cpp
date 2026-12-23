@@ -304,6 +304,7 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
         outputs_changed = true;
     }
     if (hasM(7)) { telemetry_.outputs_bitmask |= core::OutputBit::OUT4_MistCoolant;  outputs_changed = true; }
+    if (hasM(8) || hasM(9)) air_off_at_ = {}; // By hand from here on
     if (hasM(8)) { telemetry_.outputs_bitmask |= core::OutputBit::OUT3_FloodCoolant; outputs_changed = true; }
     if (hasM(9)) {
         telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT3_FloodCoolant | core::OutputBit::OUT4_MistCoolant);
@@ -465,7 +466,7 @@ bool MachineController::ProgramCheckKey::operator==(const ProgramCheckKey& o) co
 
 // Approach moves before a job (start lift to safe Z, Run From Line, resume in place), in the planning frame of
 // job_frame_ (set by the caller). Shared by the slice planner and firmware-planned boards.
-std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t start_from_segment, bool resume_in_place,
+std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t start_from_segment, JobStartMode mode,
                                                                      size_t& program_first, std::array<double, 4>& plan_start) {
     const auto& segs = program_->segments;
     const uint8_t plan_ws = job_frame_.plan_workspace;
@@ -501,7 +502,33 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
     uint16_t target_spindle_rpm = (telemetry_.commanded_spindle_rpm > 0) ? telemetry_.commanded_spindle_rpm : kFallbackSpindleRpm;
     uint8_t approach_mask = 0;
 
-    if (start_from_segment > 0) {
+    const bool is_plasma = plasmaModeLocked();
+    // Torch and laser act where they are switched on: only the place the program names will do
+    const bool is_beam = !config_.is_mill;
+    const bool resume_in_place = mode == JobStartMode::InPlace;
+    auto torchOn = [&](size_t i) {
+        return i < segs.size() && (segs[i].outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0 &&
+               segs[i].type != SegmentType::ToolChange && segs[i].type != SegmentType::ProgramStop;
+    };
+    // Fresh start, restart after Stop, or jump to a line: find the first segment with physical motion. For a torch or
+    // laser a pierce delay (G4 with the output on) counts as well: it belongs to its pierce point
+    size_t first_motion = segs.size();
+    for (size_t i = start_from_segment; i < segs.size(); ++i) {
+        if (isMotion(segs[i]) || (is_beam && start_from_segment > 0 && torchOn(i))) {
+            first_motion = i;
+            break;
+        }
+    }
+
+    if (is_plasma) {
+        // The torch is no spindle: it is only lit at the point where the program has it on, never while it travels
+        const size_t at = (mode == JobStartMode::Approach) ? first_motion : start_from_segment;
+        if (torchOn(at) && (start_from_segment > 0 || mode != JobStartMode::Approach)) {
+            spindle_needed = true;
+            approach_mask  = segs[at].outputs_mask;
+            if (segs[at].spindle_rpm > 0) target_spindle_rpm = segs[at].spindle_rpm;
+        }
+    } else if (start_from_segment > 0 && !is_beam) { // A laser has nothing to spin up: the cut itself switches it on
         bool m3_active_before = false;
         for (size_t i = start_from_segment; i > 0; --i) {
             const auto& s = segs[i - 1];
@@ -533,11 +560,14 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
         }
     }
 
+    // Continuing where it stopped, after M5 (M5 M0, or a hold on the way to the next cut): it stays off until the program's
+    // next M3. Switched on here it came on for a moment, with a laser as a burn mark
+    if (resume_in_place && !torchOn(start_from_segment)) spindle_needed = false;
+
     if (spindle_needed) {
         setProgramSpindleRpmLocked(target_spindle_rpm, false, false);
     }
 
-    const bool is_plasma = (config_.operation_mode == OperationMode::Plasma && !config_.is_mill);
     auto makePrefix = [&](SegmentType type, const ToolpathSegment& meta) {
         ToolpathSegment s{};
         s.type            = type;
@@ -564,20 +594,25 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
 
     program_first = start_from_segment;
 
-    if (resume_in_place) {
+    // A torch that was cutting when the job was held is still at its height: only a new pierce needs a touch-off
+    job_pierce_ready_ = mode == JobStartMode::AfterTouchOff ||
+                        (resume_in_place && !resume_after_stop_ && torchOn(start_from_segment));
+
+    if (mode == JobStartMode::AfterTouchOff) {
+        ToolpathSegment up = makePrefix(SegmentType::RapidMove, segs[start_from_segment]);
+        up.end_xyza_mm[2] = touch_off_.return_plan_z;
+        prefix.push_back(up);
+        cur = up.end_xyza_mm;
+        if (touch_off_.pierce_delay && spindle_needed && segs[start_from_segment].type != SegmentType::Dwell) {
+            prefix.push_back(spinUpDwell(segs[start_from_segment]));
+        }
+    } else if (resume_in_place) {
         // Resuming from Feed Hold: the tool sits on the path; continue the interrupted segment from here
-        if (spindle_needed && !telemetry_.dry_run_mode && (!telemetry_.torch_or_spindle_on || is_plasma)) {
+        const bool own_pierce_delay = is_plasma && segs[start_from_segment].type == SegmentType::Dwell;
+        if (spindle_needed && !own_pierce_delay && !telemetry_.dry_run_mode && (!telemetry_.torch_or_spindle_on || is_plasma)) {
             prefix.push_back(spinUpDwell(segs[start_from_segment]));
         }
     } else {
-        // Fresh start, restart after Stop, or jump to a line: find the first segment with physical motion
-        size_t first_motion = segs.size();
-        for (size_t i = start_from_segment; i < segs.size(); ++i) {
-            if (isMotion(segs[i])) {
-                first_motion = i;
-                break;
-            }
-        }
         // Non-motion segments (tool change, dwell, program stop) before the first motion run in place
         for (size_t i = start_from_segment; i < first_motion; ++i) {
             ToolpathSegment non_motion = segs[i];
@@ -600,32 +635,38 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
 
             if (start_from_segment > 0) {
                 // MID-PROGRAM START: lift (spindle off) -> spin up -> XY at safe Z -> descend -> continue
+                // Plasma and laser: off until it is at the pierce point
                 if (safe_z - cur[2] > 0.05) {
                     ToolpathSegment lift = makePrefix(SegmentType::RapidMove, fm);
                     lift.end_xyza_mm = {cur[0], cur[1], safe_z, cur[3]};
                     prefix.push_back(lift);
                     cur = lift.end_xyza_mm;
                 }
-                if (spindle_needed && !telemetry_.dry_run_mode) {
+                if (spindle_needed && !is_plasma && !telemetry_.dry_run_mode) {
                     prefix.push_back(spinUpDwell(fm));
                 }
+                const uint8_t travel_mask = (spindle_needed && !is_plasma) ? approach_mask : 0;
                 const bool is_cutting_motion = (fm.type == SegmentType::CutLinear ||
                                                 fm.type == SegmentType::CutArcCW || fm.type == SegmentType::CutArcCCW);
-                if (is_cutting_motion) {
+                // A rapid goes to its own end from here. Torch and beam must be at the point where the program has them on
+                if (is_cutting_motion || (is_plasma && spindle_needed) || (is_beam && fm.type == SegmentType::Dwell)) {
                     if (std::hypot(target_motion_start[0] - cur[0], target_motion_start[1] - cur[1]) > 0.05) {
                         ToolpathSegment xy_move = makePrefix(SegmentType::RapidMove, fm);
                         xy_move.end_xyza_mm  = {target_motion_start[0], target_motion_start[1], cur[2], target_motion_start[3]};
-                        xy_move.outputs_mask = spindle_needed ? approach_mask : 0;
+                        xy_move.outputs_mask = travel_mask;
                         prefix.push_back(xy_move);
                         cur = xy_move.end_xyza_mm;
                     }
                     if (cur[2] - target_motion_start[2] > 0.05) {
                         ToolpathSegment z_approach = makePrefix(SegmentType::RapidMove, fm);
                         z_approach.end_xyza_mm  = target_motion_start;
-                        z_approach.outputs_mask = spindle_needed ? approach_mask : 0;
+                        z_approach.outputs_mask = travel_mask;
                         prefix.push_back(z_approach);
                         cur = target_motion_start;
                     }
+                }
+                if (is_plasma && spindle_needed && !telemetry_.dry_run_mode && fm.type != SegmentType::Dwell) {
+                    prefix.push_back(spinUpDwell(fm)); // The cut is started in the middle: pierce again
                 }
             } else {
                 // START FROM THE BEGINNING: a first RAPID that travels in XY never drags the tool sideways
@@ -684,6 +725,7 @@ void MachineController::startJob() {
 
     auto& motion = motionLocked();
     const bool paused = telemetry_.state == ControllerState::PausedHold;
+    resume_after_stop_ = false;
     // Feed hold still decelerating, an M0 with motion queued, or a hold on a firmware board: continue that motion
     if (paused && motion.resumeHeldJob()) return;
     const ResumePoint resume = paused ? motion.pausedResumePoint() : ResumePoint{};
@@ -708,7 +750,19 @@ void MachineController::startJob() {
         return;
     }
 
-    const bool resume_in_place = resume.in_place;
+    if (touchOffBeforePierceLocked()) {
+        if (probeInputMissingLocked()) {
+            telemetry_.active_fault_message = "Cycle Start rejected: \"Touch off before each pierce\" is on, but no IHS probe pin is set";
+            return;
+        }
+        if (telemetry_.surface_compensation_active) {
+            telemetry_.active_fault_message = "Cycle Start rejected: \"Touch off before each pierce\" and the surface height "
+                                              "map both correct the torch height; switch one of them off";
+            return;
+        }
+    }
+
+    resume_after_stop_ = resume.after_stop;
 
     // If resuming from Manual Tool Change Hold (M6), confirm the new tool is installed
     const bool was_tool_hold = (telemetry_.state == ControllerState::ToolChangeHold || telemetry_.pending_tool_number > 0);
@@ -748,7 +802,7 @@ void MachineController::startJob() {
     telemetry_.active_segment_index    = start_seg;
     telemetry_.segment_progress_0_to_1 = 0.0f;
 
-    motion.startJob(start_seg, resume_in_place);
+    motion.startJob(start_seg, resume.in_place ? JobStartMode::InPlace : JobStartMode::Approach);
 }
 
 void MachineController::pauseJob() {
@@ -757,6 +811,12 @@ void MachineController::pauseJob() {
 }
 
 void MachineController::pauseJobLocked() {
+    if (pierceTouchOffActiveLocked()) {
+        // The search stops; the job is held once the machine rests (finishPierceTouchOffLocked)
+        touch_off_.pause_requested = true;
+        motionLocked().stopForEvent();
+        return;
+    }
     if (telemetry_.state != ControllerState::RunningGCode && telemetry_.state != ControllerState::DwellPierce) {
         return;
     }
@@ -781,7 +841,6 @@ void MachineController::stopJobLocked(bool is_estop) {
     torch_on_duration_s_       = 0.0;
     manual_spindle_requested_  = false;
     pulse_active_              = false;
-    air_postflow_timer_s_      = 0.0;
     last_sent_laser_pwm_duty_  = 0xFFFF;
     telemetry_.live_laser_power_pct = 0.0f;
     telemetry_.axis_vel_mm_min = {0.0, 0.0, 0.0, 0.0};
@@ -792,6 +851,7 @@ void MachineController::stopJobLocked(bool is_estop) {
 
     if (is_estop) {
         // Immediate hard cut-off of every output on E-Stop
+        air_off_at_                     = {};
         spindle_ramp_pct_               = 0.0;
         telemetry_.spindle_speed_pct    = 0.0f;
         telemetry_.spindle_ramping_up   = false;
@@ -837,6 +897,11 @@ void MachineController::stopJobLocked(bool is_estop) {
 
 void MachineController::stopJob() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (pierceTouchOffActiveLocked()) {
+        touch_off_.stop_requested = true;
+        motionLocked().stopForEvent();
+        return;
+    }
     // Path motion decelerates first (no lost steps); a firmware board runs its own stop sequence
     if (motionLocked().controlledStop()) return;
     stopJobLocked();

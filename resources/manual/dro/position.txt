@@ -1,0 +1,40 @@
+# Position readout
+keywords: dro digital readout coordinates work machine mpos wpos zero home homing home all origin speed velocity a axis rotary spindle g54
+
+Shows where the tool is and how fast each axis moves. The buttons set the zero point, home the axes and drive back to zero.
+
+image: dro_position.png
+@ 44,44,137,32 | left bottom 4 | Work position | Distance from the work zero. Programs use these numbers.
+@ 14,98,192,44 | left dot | Green frame | The axis is homed. Its **H** button and speed are green too.
+@ 20,226,158,34 | left | A axis | Rotary axis, in degrees. No green frame here: it is not homed.
+@ 8,276,102,34 | left | Zero all | Makes this point the work zero of all axes. **Nothing moves.**
+@ 118,276,102,34 | left bottom | Home all | Drives the axes to their home switches: Z first, then Y, then X.
+@ 8,324,433,20 | left | Spindle speed | Speed in % while the spindle starts, runs or stops.
+@ 209,36,124,22 | right top | Machine position | Distance from machine zero, which the home switches define.
+@ 372,41,62,36 | right | Zero one axis | Sets the work zero of X here. The machine does not move.
+@ 209,120,124,22 | right bottom | Speed | How fast this axis moves right now.
+@ 338,163,28,36 | right bottom | Home one axis | Drives only this axis to its home switch.
+@ 338,276,103,34 | right | Probe Z | Opens the dialog that finds the Z zero with a probe.
+@ 228,276,102,34 | right bottom | Go to zero | **Moves** X and Y to the work zero. Z stays up.
+
+## Set zero or go to zero?
+
+= Zero X, Y, Z, A | Sets the work zero of one axis at the present position. The number becomes 0.000, the tool stays where it is.
+= ZERO ALL | The same for all axes at once.
+= GO TO ZERO | The tool drives to X 0, Y 0. Z first goes up to **M6 Safe Z Retract** (Settings, Tool Change) if it is lower, and does not come down again.
+= HOME ALL | The tool drives to the home switches. This sets the machine zero, not the work zero.
+
+warning: Keep the area clear before you press **GO TO ZERO**, **HOME ALL** or **H**: these buttons start a movement.
+
+## Good to know
+
+- The zero buttons change the active work offset (G54 unless you chose another one). It is kept when the application closes.
+- Zero cannot be changed while the machine moves or a program is paused.
+- **HOME ALL** does not home the A axis: use the **H** button of A. A GRBL-family board homes in its own order.
+- **H** and **HOME ALL** stay gray until every end stop was checked once: Settings, Limits & Homing, End Stop Check.
+- On GRBL-family boards that home all axes together, only **HOME ALL** works.
+- The A line is only shown when A is an axis of its own. When A drives the second motor of a gantry, it is zeroed and homed with its axis.
+- With inches selected under Settings, Motors, the positions are in inches and the speed is in inches per minute.
+- BreakoutCut has no A axis and no spindle bar. In the minimal layout the machine position and speed are hidden.
+
+see: dro/probe_z, dro/jog_continuous, offsets/cards, limits/endstops

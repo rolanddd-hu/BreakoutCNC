@@ -6,6 +6,11 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
 ## 0.5 (in development)
 
 ### Added
+- **User manual in the application** (**F1**, or the **?** button in the title bar): searchable, with a tree of pages and
+  labelled screenshots. Point at a label to light up its part of the picture. Its 95 pages cover both applications: first
+  steps, every panel, every settings section, G-codes, scripts, plasma, laser, the Mach3 import and a list of problems and
+  solutions. While the manual has the keyboard, the jog keys do not move the machine; Esc is still the E-stop while the
+  machine moves.
 - **Board selector** (*Connection* > **Board**): besides the RNR Eco Motion 2.0, BreakoutMill and BreakoutCut drive
   **GRBL 1.1**, **grblHAL** and **FluidNC** boards over USB serial or the network (telnet port). The app identifies
   the firmware when connecting and says so when a different flavour answers.
@@ -39,6 +44,11 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
 - **Test mode without a board:** start BreakoutMill or BreakoutCut with `--fake-board` to drive a built-in GRBL 1.1,
   grblHAL and FluidNC emulator. Hardware access and the VFD link are off in this mode, and it uses its own settings
   file (`*_settings_fakeboard.ini`).
+- Test mode (`--fake-board`): an **Emulated Board** window with the limit switches, E-stop, motor fault, door and probe
+  inputs, the feed hold and cycle start buttons, and faults (failed homing, any alarm, a refused line, unread lines, no
+  answers, a restart, a failed arc). The End Stop Check and homing can be tried in this mode too.
+- Program check: warns when a mill or plasma program runs on a GRBL-family board in laser mode (`$32` = 1), which
+  switches the spindle or torch off during rapids.
 - Program check: warnings for G61 / G64 (no effect on these boards) and for THC programs on a board that cannot run
   THC.
 - BreakoutCut laser: **S for 100% Power** (*Laser Power*), 1000 by default or 255 for CAM that writes `S0`-`S255`; the
@@ -46,11 +56,131 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
 - **Hooks** in *Scripts & Macros*: tick **M6 script** (BreakoutMill) and **Home script**. With the home script ticked,
   HOME ALL runs `home_all.lua`; the H buttons of single axes always use the built-in cycle. Lua: `cnc.home("Z")` and
   `cnc.home()` start the built-in homing cycle from a script.
+- **Search settings**: a search field on top of the settings column. It shows only the sections with a matching setting
+  (also by related words, such as *baud* or *steps*), and on GRBL-family boards the matching board settings (`$110`, *max
+  rate*). Clearing it brings back every section, open or closed as before.
+- **End Stop Check** (*Limits & Homing*): homing is locked until every home and limit switch was pressed by hand once, on
+  request, and seen to work. A broken wire, a wrong polarity, swapped or missing switches are found before the machine
+  moves. The result is saved; changing a pin or polarity locks homing again. It covers the HOME buttons, scripts and
+  `$H` in the board console, on the RNR board and on GRBL-family boards. **After updating, run the check once before
+  homing.** HOME ALL is refused before anything moves when an axis has no home switch.
+- **Square the gantry when homing** (*Limits & Homing*, RNR board with a Dual-Motor Gantry, off by default): with a home
+  switch for each motor, homing stops each side of the gantry at its own switch. One motor moves alone by at most **Max
+  Correction**; when the second switch is not found within it, the motor goes back and homing stops with a message.
+- **2D toolpath view**: a dashed horizontal and a vertical line through the tool position run from edge to edge of the view.
+- **MDI from the keyboard**: Enter puts the cursor in the MDI field when no other field is in use; Enter again sends the
+  command and leaves the field, so the machine can be jogged right away. A refused command stays there to be corrected.
+- **MDI history**: Up / Down in the MDI field bring back the commands sent before.
+- **Steps/mm Calibration** (*Motors*): a five-step wizard. Choose the axis, direction and distance; the axis takes up its
+  play and makes a measured move; enter how far it really went, and the new Steps/mm is worked out and saved. It warns
+  when the correction looks like wrong microstepping or mixed-up units, can test again, move back and undo. On
+  GRBL-family boards it changes the board's own setting (`$100`-`$103`, or FluidNC's `steps_per_mm`).
+- **Shift + jog key** jogs at the maximum speed of the axis (rapid), also pressed or released during a jog. Without Shift
+  the keys use the **Jog Speed** setting as before; its tooltip shows the resulting speeds.
 - A settings file that cannot be saved (read-only folder) is reported in the window instead of being lost silently.
 - The window draws about 15 frames per second instead of 60 while nothing changes (machine at rest, no camera, no
   input for a second), and wakes at once on any input.
+- BreakoutCut: **Touch off before each pierce** (*Initial Height Sensing*). With a floating head or ohmic sensing, a program finds
+  the sheet again before every torch start, sets work Z 0 there and pierces at the program's height. Without contact the
+  job pauses and the torch does not fire. Off by default; works with and without THC, on RNR and GRBL-family boards.
 
 ### Fixed
+- **RNR board, Z readout after a probe contact:** after **Floating-Head Z Touch-Off** in BreakoutCut, and between the points of
+  *SURFACE* probing in BreakoutMill, the head stood still while the Z readout went on counting. The board ends its motion at a
+  contact and drops every move until a new one is announced to it, and the application did not do that for its own moves
+  after a contact. The same moves were missing after the walls of the built-in hole center probing, after measuring a
+  tool, and after homing on a switch (the pull-off, and the search after backing off a pressed switch).
+- **RNR board, light touches:** a contact too short to show up in a status report stopped the board, but not the
+  application: the readout ran on to the end of the search. Most likely on bare metal, with **PROBE ON TOP OF WORKPIECE**.
+  The application now sees that the board has stopped and takes over its position. When the board stops without any sign of
+  a contact, no zero is set and a message says so.
+- RNR board: a probe move that touched nothing left the probe armed, and a contact at the very end of the search was missed.
+- **Outside corners** (*Probing*): the routine now drives around the corner. Before, it searched for the second edge from the
+  same side of the workpiece and could not find it. Start beside the workpiece, at most **XY Clearance** from the corner.
+- **Center of a bar or round part from outside** (*Probing*): the routine stopped with a script error after the first touch.
+- BreakoutCut laser: **Zero Work Coordinates to Red Dot** sets X0 Y0 where the red dot is. Before, it only moved the present
+  zero by the offset, again at every click.
+- BreakoutCut laser: **Air Pre-Flow Delay** works. With auto air assist a program switches the air on and waits this long before
+  the laser fires, unless the air is still on. Before, the setting was saved but not used.
+- **GRBL-family boards, laser: Air Post-Flow Delay** works. With auto air assist the air stays on at least this long after a cut,
+  while the machine already moves on; only at the end of a program and at `M0` the rest of the time is waited for. On short
+  ways the air stays on for the next cut. Before, it went off together with the beam. After a program without `M30` the
+  air of auto air assist goes off as well.
+- **RNR board, laser: Air Post-Flow Delay** works. The air stays on for this time after the beam: on the way to the next cut, at the
+  end of a program, at `M0` and after **STOP**. Before, it went off together with the beam, came on again at `M0` and
+  stayed on there, and stayed on after Stop and after a program without `M30`.
+- **RNR board, `M0` / `M1` without `M5`:** spindle, torch and laser stay on until the last move is finished. Before, they went off up
+  to 75 ms early, and a laser came on for a moment before the air when the program went on.
+- **GRBL-family boards, program stop (`M0` / `M1`):** spindle, torch and laser are switched off at the stop. Before, the board
+  kept them on, also with `M5` before `M0`, while the application showed them as off.
+- Continuing after `M5` `M0`, or after a hold on the way between two cuts, no longer switches the spindle or laser on for a
+  moment before the program does.
+- **BreakoutCut laser, burn marks when starting in the middle:** with **Set Next Line** the beam came on where the head stood, for
+  0.1 s and more, before it travelled to the line; on GRBL-family boards also when continuing after `M0`. It now
+  comes on only at the place where the program has it on. A `G4` with the beam on is made at its own place as well.
+- BreakoutCut: the gaps between the settings groups are even, the same as in BreakoutMill.
+- *Tool Table* and the table of the Mach3 machine test were cut off at the right at 1920 x 1080: every button and column
+  is visible now.
+- Texts: the tooltip of the inside right wall in *Probing* named the wrong direction, and the button for the simulated lid
+  in *Laser Interlocks* said the opposite of what it did.
+- **Color themes:** switching between a dark and a light theme left the old background color in some windows until the
+  next start.
+- **GRBL-family boards, limit alarms:** after a hard or soft limit alarm, and after grblHAL's E-stop or motor fault input,
+  the board only accepts a reset. **RESET E-STOP** now makes it; before, the machine stayed locked, and a GRBL 1.1 board
+  was reported as disconnected. A grblHAL board switched on with its E-stop pressed connects once it is released.
+- **GRBL-family boards, Stop while homing:** Stop now ends the homing cycle at once. Before, the axis kept moving: the
+  boards ignore a feed hold while homing. The machine must be homed again afterwards.
+- **GRBL-family boards, tiny arcs:** an arc shorter than about 0.001 mm could be cut as a full circle.
+- **GRBL-family boards, laser:** changing the power between moves no longer stops the motion for a moment, which left
+  marks.
+- **GRBL-family boards, jogging:** on grblHAL, commands could hang after a jog was released; a slow continuous jog lost
+  speed until it stood still.
+- GRBL-family boards: Stop pressed right after Resume could reset the board while it was moving and lose the position.
+  Cycle Start right after Stop is no longer refused.
+- **grblHAL, homed axes:** the board forgets its homing at every reset, also after a normal Stop, without saying so. The app
+  went on showing the axes as homed although the board no longer checked its travel limits. It now asks the board.
+- **grblHAL, homing required:** a board set to need homing after switching on (`$22`), or with a limit switch held, refuses
+  to be unlocked, and the app never left E-stop, so it could not be homed. RESET E-STOP now enables the machine for HOME ALL.
+- **grblHAL, hanging stops:** with a very low acceleration a board can hang while it stops a jog or a feed hold, which
+  blocked every further command. The app now notices it within a second and resets the board.
+- GRBL-family boards: continuous jogs kept too little motion queued and ran slower than set, slow ones at about half the
+  speed on a grblHAL board. A jog key held at the end of the travel no longer repeats jogs the board refuses.
+- GRBL-family boards: RESET E-STOP with a limit switch still pressed now says so. The board stops only at the moment a
+  switch is pressed: until it is released, the axis can also be moved further into it.
+- GRBL-family boards: right after connecting, the board's own position showed for a moment instead of the saved one.
+- GRBL-family boards: the rapid override is set again after Stop, and follows the board's own buttons.
+- GRBL-family boards: the reason of a failed homing cycle stays on screen instead of "Connected to...".
+- grblHAL: after homing a single axis it is shown as homed; input `T` is named *Optional stop*; boards built without the
+  legacy real-time commands work.
+- GRBL 1.1: lines are kept to the 79 characters the firmware accepts.
+- **GRBL 1.1, Steps/mm:** after a change of `$100`-`$102` the next move had the wrong length (a 1 mm jog moved 4.3 mm),
+  because the board went on calculating with its old position. The app now resets the board after such a change, and an
+  axis with new Steps/mm has to be homed again.
+- **GRBL-family boards, jobs that never ended:** when a single "ok" of the board got lost on the USB connection, the job stood
+  still or never finished. The app now asks the board, sees that the lines were carried out and goes on; the Board Console
+  notes it.
+- GRBL-family boards: the reason why the board refused a setting disappeared after a moment. It stays now.
+- GRBL 1.1: an Arduino that started slowly was reported as "The board restarted: position lost" right after connecting. The
+  message that another firmware than the selected board has answered was overwritten at once; it stays now.
+- **FluidNC, settings:** *Board Settings* and the Steps/mm wizard first showed FluidNC's `$` numbers, which the board does not
+  let anyone change. The configuration is now read when connecting, and FluidNC 4's spelling of the axes is understood.
+  The panel says that changes are lost at a restart unless they are in the configuration file.
+- **FluidNC, locked when connecting:** a board already locked by a limit switch or its E-stop answered the unlock with "ok" but
+  stayed locked, so RESET E-STOP had no effect on it. The app now resets the board first.
+- FluidNC: the board's E-stop input is recognised and shown. The *End Stop Check* must be made again when the pin or
+  polarity of a limit switch changes in the configuration. The program check knows the board's maximum rates.
+- FluidNC: `$S` in the Board Console no longer empties the *Board Settings* list.
+- **Dual-Motor Gantry (RNR):** the position of the slaved A motor was wrong. The motor made every step of its master axis,
+  but continuous jogs did not count them in the A position, a different Steps/mm of A scaled it, and zeroing or homing
+  the master left A as it was. A now always has the position, zero and homed state of its master axis, and it is no
+  longer shown in the position readout and the work offsets. It cannot be zeroed or homed on its own.
+- Dual-Motor Gantry: the first move of a program could be slowed down by an A distance that is not travelled. Soft limits
+  set for A no longer apply while it is slaved. Continuous jogs keep within the maximum speed of both motors, as
+  programs already did. With A following Z, torch height control moved only the Z motor, not the second one.
+- Changing Steps/mm of a homed axis kept it marked as homed, although machine zero had moved: soft limits and G53 / G28
+  moves were then off. The axis now has to be homed again (RNR board).
+- **Jog keys:** a jog key that is held while a text field loses the keyboard, while an
+  E-stop is reset, or after a single step (Ctrl) does nothing until it is pressed again.
 - **Board Settings** (GRBL-family boards): long setting names ran under the value fields, and it was hard to see
   which value belonged to which name. Each group is now a card: a header with the number of settings, then one row per
   setting with its number in a column of its own, the name, and the value field with the unit inside it on the right,
@@ -82,6 +212,9 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
   - A controlled stop could leave the board a few hundredths of a millimetre off.
 - **Laser `S0` cut at full power** on the RNR board and kept the previous power on GRBL-family boards. `S0` is now 0 %
   (beam off).
+- **Huanyang VFD:** the connection dropped about 3 seconds after connecting, and starting a program then ended in an
+  E-stop (*"Huanyang VFD is not responding"*). The VFD's status replies were read with the wrong length and rejected,
+  so the live speed, current, voltage and temperature never arrived either.
 - **Huanyang VFD:** switching the VFD off in the settings (or closing the application) while the spindle ran could
   leave the spindle running. A stop command is now sent and acknowledged first.
 - The shipped `home_all.lua` scripts called a Lua function that did not exist (`cnc.home`).
@@ -140,6 +273,18 @@ All notable changes to BreakoutCNC are listed here. The version number is set on
   to fit, status moved to the tooltip).
 - In step jog mode the status box under the jog pad is no longer cut off: the key hint is hidden when there is no room
   (its text moves to the STOP JOG tooltip).
+- BreakoutCut: **Floating-Head Z Touch-Off** uses the **Floating Head Switch Offset**. It was ignored, so work Z 0 was at the
+  point where the switch trips, below the sheet surface, and the torch cut too low by the travel of the head. The offset
+  is now a setting of its own, 0 by default: before, the field changed the plate thickness of **PROBE Z**. **With a
+  floating head, measure the travel and enter it.**
+- BreakoutCut: the **Floating-Head Z Touch-Off** button moves at **IHS Search Speed** (300 mm/min by default) instead of always
+  400 mm/min.
+- BreakoutCut: continuing after a feed hold between two cuts, or starting in the middle of a plasma program, fired the torch
+  where it stood and travelled to the cut with it on. It now fires only at the point where the program has it on.
+- RNR board: a feed hold with the torch or spindle on stopped the axes at once, switched the torch on again for a moment
+  and only then made the slow-down. It now slows down along the path with the torch off.
+- RNR board: each probe contact left the machine position off by the motion that was still buffered (up to a few tenths of
+  a mm). The board's own step counters are now used.
 
 ### Changed
 - Large programs need less memory: a parsed move takes 136 bytes instead of 192 (G53 / G28 / G30 end points are kept

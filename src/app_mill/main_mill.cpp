@@ -8,12 +8,14 @@
 #include "ui_common/frame_stats.h"
 #include "ui_common/toolpath_viewport.h"
 #include "ui_common/dro_panel.h"
+#include "ui_common/settings_search.h"
 #include "ui_common/io_status_bar.h"
 #include "ui_common/gcode_panel.h"
 #include "ui_common/app_dir.h"
 #include "ui_common/remote_upload.h"
 #include "ui_common/app_shell.h"
 #include "ui_common/machine_settings_sections.h"
+#include "ui_common/steps_calibration_card.h"
 #include "core/util/utf8_path.h"
 #include "ui_common/scripting_panel.h"
 #include "ui_common/probe_panel.h"
@@ -27,6 +29,7 @@
 #include "ui_common/camera_panel.h"
 #include "ui_common/board_panels.h"
 #include "ui_common/fake_board_mode.h"
+#include "ui_common/fake_board_panel.h"
 #include "imgui.h"
 
 #include <fstream>
@@ -90,6 +93,7 @@ int main(int argc, char** argv) {
     viewport.setFollowToolLabel("Follow Endmill");
     viewport.setIsometric3D(saved_settings.ui.isometric_3d);
     ui::DroAndJogPanel    dro_panel;
+    ui::SettingsSearch    settings_search;
     ui::GCodeProgramPanel gcode_panel;
     gcode_panel.setMachineType(gcode::MachineType::Mill);
     ui::ScriptingPanel    scripting_panel;
@@ -288,6 +292,7 @@ int main(int argc, char** argv) {
             controller.triggerEStop();
         }
         ui::renderSettingsSaveWarning(settings_save_error);
+        if (fake_board) ui::renderFakeBoardPanel(controller);
 
         // Process any pending remote G-Code upload from the web server
         {
@@ -448,14 +453,14 @@ int main(int argc, char** argv) {
             const auto perf_right_col = std::chrono::steady_clock::now();
             ImGui::BeginChild("##MillRightCol", ImVec2(right_col_w, workspace_h), false, ImGuiWindowFlags_NoScrollbar);
             {
+                settings_search.renderField(); // Above the scrolling part, so it stays in view
                 ImGui::BeginChild("##MillSettingsScroll", ImVec2(0.0f, 0.0f), true);
                 {
-                    ImGui::SetNextItemOpen(saved_settings.ui.header_spindle_open, ImGuiCond_Once);
-                    bool sp_hdr_open = ImGui::CollapsingHeader("Spindle & Feed");
-                    if (sp_hdr_open != saved_settings.ui.header_spindle_open) {
-                        saved_settings.ui.header_spindle_open = sp_hdr_open;
-                        markSettingsDirty();
-                    }
+                    const bool sp_hdr_open = settings_search.header(
+                        "Spindle & Feed",
+                        "speed rpm s word override ramp up down spin time feed rate f rapid rapids percent "
+                        "motor max commanded cw ccw m3 m4 m5",
+                        saved_settings.ui.header_spindle_open, markSettingsDirty);
                     if (sp_hdr_open) {
                         core::MachineConfig sp_cfg = *controller.getConfigShared();
                         bool sp_cfg_changed = false;
@@ -909,12 +914,12 @@ int main(int argc, char** argv) {
             // USB MOTION CONTROLLER & CONNECTION (RNR ECO MOTION 2.0)
             // Positioned directly above Huanyang VFD settings
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_usb_open, ImGuiCond_Once);
-            bool usb_hdr_open = ImGui::CollapsingHeader("Connection");
-            if (usb_hdr_open != saved_settings.ui.header_usb_open) {
-                saved_settings.ui.header_usb_open = usb_hdr_open;
-                markSettingsDirty();
-            }
+            const bool usb_hdr_open = settings_search.header(
+                "Connection",
+                "board controller usb serial com port baud rate baudrate network ethernet wifi tcp "
+                "telnet ip address host connect disconnect simulator grbl grblhal fluidnc rnr dtr "
+                "step pulse rate khz firmware driver unlock",
+                saved_settings.ui.header_usb_open, markSettingsDirty);
             if (usb_hdr_open) {
                 ui::IoStatusBar::renderUsbConnectionSection(controller, telemetry, [&]() {
                     markSettingsDirty();
@@ -926,24 +931,32 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             if (board_caps.family == board::Family::FirmwarePlanned) {
                 static bool board_settings_open = false;
-                ImGui::SetNextItemOpen(board_settings_open, ImGuiCond_Once);
-                board_settings_open = ImGui::CollapsingHeader("Board Settings");
-                if (board_settings_open) ui::renderFirmwareSettings(controller, telemetry);
+                const bool setting_found = settings_search.active() &&
+                                           ui::firmwareSettingsMatch(controller, settings_search);
+                if (settings_search.header(
+                        "Board Settings",
+                        "grbl grblhal fluidnc firmware $$ backup restore read write",
+                        board_settings_open, {}, setting_found)) {
+                    ui::renderFirmwareSettings(controller, telemetry, &settings_search);
+                }
                 static bool board_console_open = false;
-                ImGui::SetNextItemOpen(board_console_open, ImGuiCond_Once);
-                board_console_open = ImGui::CollapsingHeader("Board Console");
-                if (board_console_open) ui::renderBoardConsole(controller, telemetry);
+                if (settings_search.header(
+                        "Board Console",
+                        "terminal command line log exchange report $$ grbl grblhal fluidnc diagnostics",
+                        board_console_open)) {
+                    ui::renderBoardConsole(controller, telemetry);
+                }
             }
 
             // -----------------------------------------------------------------
             // HUANYANG VFD (RS485 SPINDLE INVERTER) - Positioned directly below USB Connection
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_vfd_open, ImGuiCond_Once);
-            bool vfd_hdr_open = ImGui::CollapsingHeader("Huanyang VFD");
-            if (vfd_hdr_open != saved_settings.ui.header_vfd_open) {
-                saved_settings.ui.header_vfd_open = vfd_hdr_open;
-                markSettingsDirty();
-            }
+            const bool vfd_hdr_open = settings_search.header(
+                "Huanyang VFD",
+                "inverter rs485 modbus serial com port baud rate baudrate slave id address pd163 "
+                "pd005 pd011 pd144 frequency hz min max spindle rpm stall estop e-stop communication "
+                "loss comm speed monitoring tolerance current amps voltage temperature alarm",
+                saved_settings.ui.header_vfd_open, markSettingsDirty);
             if (vfd_hdr_open) {
                 core::MachineConfig cfg = *controller.getConfigShared();
                 bool vfd_changed = false;
@@ -1254,12 +1267,11 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // MACH3 TOOL CHANGER (M6 AUTO ATC / MANUAL TOOLCHANGE FALLBACK)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_toolchanger_open, ImGuiCond_Once);
-            bool tc_hdr_open = ImGui::CollapsingHeader("Tool Change");
-            if (tc_hdr_open != saved_settings.ui.header_toolchanger_open) {
-                saved_settings.ui.header_toolchanger_open = tc_hdr_open;
-                markSettingsDirty();
-            }
+            const bool tc_hdr_open = settings_search.header(
+                "Tool Change",
+                "toolchange changer atc m6 park position xy safe z height retract manual automatic "
+                "prompt ignore",
+                saved_settings.ui.header_toolchanger_open, markSettingsDirty);
             if (tc_hdr_open) {
                 core::MachineConfig cfg = *controller.getConfigShared();
                 bool tc_changed = false;
@@ -1370,12 +1382,10 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // TOOL TABLE & TOOL LENGTH OFFSETS (G43 H<n>)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_tool_table_open, ImGuiCond_Once);
-            bool tt_hdr_open = ImGui::CollapsingHeader("Tool Table");
-            if (tt_hdr_open != saved_settings.ui.header_tool_table_open) {
-                saved_settings.ui.header_tool_table_open = tt_hdr_open;
-                markSettingsDirty();
-            }
+            const bool tt_hdr_open = settings_search.header(
+                "Tool Table",
+                "length offset g43 g49 h tlo diameter reference setter measure tools library",
+                saved_settings.ui.header_tool_table_open, markSettingsDirty);
             if (tt_hdr_open) {
                 tool_table_panel.render(controller, telemetry, [&]() {
                     saved_settings.machine = *controller.getConfigShared();
@@ -1386,12 +1396,11 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // TOUCH PROBE & TOOL SETTER DECK (MILL)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_probe_macro_open, ImGuiCond_Once);
-            bool probe_macro_hdr_open = ImGui::CollapsingHeader("Probing");
-            if (probe_macro_hdr_open != saved_settings.ui.header_probe_macro_open) {
-                saved_settings.ui.header_probe_macro_open = probe_macro_hdr_open;
-                markSettingsDirty();
-            }
+            const bool probe_macro_hdr_open = settings_search.header(
+                "Probing",
+                "probe touch plate z zero edge corner hole boss center surface height map auto level "
+                "compensation grid smoothing warp tool setter",
+                saved_settings.ui.header_probe_macro_open, markSettingsDirty);
             if (probe_macro_hdr_open) {
                 core::MachineConfig probe_cfg = *controller.getConfigShared();
                 probe_panel.render(controller, telemetry, probe_cfg, &viewport);
@@ -1400,12 +1409,11 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // TOUCH PROBE & TOOL PLATE SETTINGS
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_probe_settings_open, ImGuiCond_Once);
-            bool probe_set_hdr_open = ImGui::CollapsingHeader("Probe Settings");
-            if (probe_set_hdr_open != saved_settings.ui.header_probe_settings_open) {
-                saved_settings.ui.header_probe_settings_open = probe_set_hdr_open;
-                markSettingsDirty();
-            }
+            const bool probe_set_hdr_open = settings_search.header(
+                "Probe Settings",
+                "probing pin input active low invert polarity touch plate thickness tip diameter fast "
+                "slow feed speed travel retract clearance depth hole bore workpiece",
+                saved_settings.ui.header_probe_settings_open, markSettingsDirty);
             if (probe_set_hdr_open) {
                 core::MachineConfig cfg = *controller.getConfigShared();
                 bool probe_changed = false;
@@ -1596,14 +1604,13 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // WORKSPACES / COORDINATE SYSTEMS (G54 - G59)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_workspaces_open, ImGuiCond_Once);
-            bool ws_hdr_open = ImGui::CollapsingHeader("Work Offsets");
-            if (ws_hdr_open != saved_settings.ui.header_workspaces_open) {
-                saved_settings.ui.header_workspaces_open = ws_hdr_open;
-                markSettingsDirty();
-            }
+            const bool ws_hdr_open = settings_search.header(
+                "Work Offsets",
+                "workspace coordinate system wcs g54 g55 g56 g57 g58 g59 zero origin fixture",
+                saved_settings.ui.header_workspaces_open, markSettingsDirty);
             if (ws_hdr_open) {
-                workspace_panel.render(controller, telemetry, true, [&]() {
+                // A slaved A motor has the offsets of its master axis
+                workspace_panel.render(controller, telemetry, controller.getConfigShared()->gantryMasterAxis() < 0, [&]() {
                     saved_settings.machine.workspace_offsets_mm = controller.getWorkspaceOffsets();
                     saved_settings.machine.active_workspace     = controller.getActiveWorkspace();
                     markSettingsDirty();
@@ -1613,12 +1620,12 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // OPTICAL CAMERA POSITIONING & REMOTE WEBCAM MONITORING (MILL)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_camera_open, ImGuiCond_Once);
-            bool cam_hdr_open = ImGui::CollapsingHeader("Camera & Remote View");
-            if (cam_hdr_open != saved_settings.ui.header_camera_open) {
-                saved_settings.ui.header_camera_open = cam_hdr_open;
-                markSettingsDirty();
-            }
+            const bool cam_hdr_open = settings_search.header(
+                "Camera & Remote View",
+                "webcam video stream crosshair overlay alignment calibration fov field of view mirror "
+                "http server port web browser phone access code password network remote monitoring "
+                "upload estop",
+                saved_settings.ui.header_camera_open, markSettingsDirty);
             if (cam_hdr_open) {
                 if (camera_panel.render(controller, telemetry, &viewport, true)) {
                     saved_settings.machine = *controller.getConfigShared();
@@ -1629,12 +1636,11 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // INPUTS & OUTPUTS (PIN ASSIGNMENT)
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_io_open, ImGuiCond_Once);
-            bool io_hdr_open = ImGui::CollapsingHeader("Inputs & Outputs");
-            if (io_hdr_open != saved_settings.ui.header_io_open) {
-                saved_settings.ui.header_io_open = io_hdr_open;
-                markSettingsDirty();
-            }
+            const bool io_hdr_open = settings_search.header(
+                "Inputs & Outputs",
+                "io pins pin assignment function relay invert polarity active low coolant flood mist "
+                "air spindle direction custom name terminal out1 out2 out3 out4 in1",
+                saved_settings.ui.header_io_open, markSettingsDirty);
             if (io_hdr_open && !host_board) {
                 ui::renderNotUsedByBoardNote("The functions and polarity of the inputs and outputs", board_caps);
             } else if (io_hdr_open) {
@@ -1648,12 +1654,14 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // END-STOPS, HOMING & SOFT LIMITS CONFIGURATION
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_limits_open, ImGuiCond_Once);
-            bool limits_hdr_open = ImGui::CollapsingHeader("Limits & Homing");
-            if (limits_hdr_open != saved_settings.ui.header_limits_open) {
-                saved_settings.ui.header_limits_open = limits_hdr_open;
-                markSettingsDirty();
-            }
+            const bool limits_hdr_open = settings_search.header(
+                "Limits & Homing",
+                "check test verify locked square squaring gantry dual motor "
+                "home switch switches end stop endstop estop e-stop emergency pin input active low "
+                "invert soft limit travel min max pull off pulloff direction homing speed feed "
+                "require homing g53 g28 g30 program start safe z lift corner corners curve curves "
+                "tolerance rounding acceleration smoothing",
+                saved_settings.ui.header_limits_open, markSettingsDirty);
             if (limits_hdr_open) {
                 ui::renderLimitsHomingSection(settings_ctx);
             }
@@ -1661,18 +1669,21 @@ int main(int argc, char** argv) {
             // -----------------------------------------------------------------
             // MACHINE MOTOR TUNING
             // -----------------------------------------------------------------
-            ImGui::SetNextItemOpen(saved_settings.ui.header_motor_open, ImGuiCond_Once);
-            bool motor_hdr_open = ImGui::CollapsingHeader("Motors");
-            if (motor_hdr_open != saved_settings.ui.header_motor_open) {
-                saved_settings.ui.header_motor_open = motor_hdr_open;
-                markSettingsDirty();
-            }
+            const bool motor_hdr_open = settings_search.header(
+                "Motors",
+                "axis tuning steps per mm inch step pulse max speed velocity acceleration accel "
+                "deceleration decel direction dir invert reverse active low polarity units metric "
+                "imperial unit gantry dual motor slave slaved slaving a follows mach3 import migrate "
+                "xml jog rapid calibrate calibration wizard measure distance accuracy",
+                saved_settings.ui.header_motor_open, markSettingsDirty);
             if (motor_hdr_open && !board_caps.app_owns_motor_tuning) {
                 ui::renderNotUsedByBoardNote("Steps per mm, speeds and accelerations", board_caps);
+                ui::renderStepsCalibrationCard(settings_ctx); // Steps/mm is in the board: the wizard writes it there
             } else if (motor_hdr_open) {
                 ui::renderMotorsSection(settings_ctx);
             }
 
+                    settings_search.renderNoMatches();
                 }
                 ImGui::EndChild(); // ##MillSettingsScroll
             }

@@ -39,6 +39,8 @@ struct JobRequest {
     double laser_z_plan = 0.0;
     bool   laser_dynamic = true;           // M4
     bool   laser_air_assist = false;
+    double laser_air_preflow_s = 0.0;      // Dwell between switching the air on and the beam
+    double laser_air_postflow_s = 0.0;     // The air stays on at least this long after the last cutting move
     float  laser_min_duty_pct = 0.0f, laser_max_duty_pct = 100.0f;
     uint16_t laser_s_max = 1000;           // S value for 100 % power
     float  laser_power_override_pct = 100.0f;
@@ -48,13 +50,15 @@ struct JobRequest {
     float  pierce_delay_override_s = 0.0f;
     bool   plasma = false;
     bool   ends_with_program_end = false;  // M2 / M30: coolant off at the end as well
+    bool   touch_off_before_pierce = false; // Plasma: a TouchOff sync point ends the job each time before the torch goes on
+    bool   pierce_ready = false;           // ...but not the first time (just touched off)
     // Spindle state when the job starts (app-driven spindle: a change is a sync point)
     bool     spindle_on_at_start = false;
     bool     spindle_ccw_at_start = false;
     uint16_t rpm_at_start = 0;
 };
 
-enum class SyncKind : uint8_t { ToolChange, ProgramStop, SpindleChange };
+enum class SyncKind : uint8_t { ToolChange, ProgramStop, SpindleChange, TouchOff };
 
 class FirmwarePlannedPath {
 public:
@@ -89,7 +93,10 @@ public:
     std::shared_ptr<transport::ProtocolLog> log() const { return log_; }
 
     // Machine shift S: app machine position = firmware machine position + S (machines without home switches)
-    void setMachineShift(const std::array<double, 4>& shift) { shift_ = shift; }
+    void setMachineShift(const std::array<double, 4>& shift) {
+        shift_ = shift;
+        for (size_t a = 0; a < 4; ++a) fb_.machine_pos_mm[a] = fw_mpos_[a] + shift_[a]; // Not only from the next report on
+    }
     const std::array<double, 4>& machineShift() const { return shift_; }
     std::array<double, 4> firmwareMachinePos() const { return fw_mpos_; }
 
@@ -110,6 +117,16 @@ public:
     void emergencyStop();          // Any thread: soft reset at once
     bool unlock(std::string* error);
     bool inAlarm() const { return fw_state_ == "Alarm"; }
+    // Another firmware than the selected board has answered (empty: the right one). Shown with the connected message
+    const std::string& selectionNote() const { return selection_note_; }
+    // After a hard or soft limit alarm (grblHAL: also its E-stop input and motor fault) the board takes nothing but a
+    // soft reset. startRecovery() resets it, waits for it and unlocks it; the Recovered event follows.
+    bool alarmNeedsReset() const {
+        // FluidNC answers $X with ok but stays locked after such an alarm. One that was there before the app connected is
+        // not known: a reset helps in every case
+        return alarm_needs_reset_ || (fw_.flavour == board::grbl::Flavour::FluidNC && fw_state_ == "Alarm" && last_alarm_ == 0);
+    }
+    bool startRecovery(std::string* error);
     void setFeedOverride(float pct);
     void setRapidOverride(float pct);
     void setSpindleOverride(float pct);
@@ -136,15 +153,15 @@ public:
 
     // ---- Firmware settings ----
     const board::grbl::SettingsSnapshot& settings() const { return settings_; }
-    void requestSettings();        // $$ (and $CD on FluidNC)
+    void requestSettings(bool after_write = false); // $$ (and $CD on FluidNC)
     bool writeSettings(const std::vector<std::pair<std::string, std::string>>& id_values, std::string* error);
 
     // Line of the job the tracker is on (testing / diagnostics)
     size_t trackedMoveCount() const { return sent_moves_.size(); }
 
 private:
-    enum class Phase : uint8_t { Closed, WaitWelcome, Identify, ReadSettings, ReadEnums, ReadCodes, ReadParams, Ready };
-    enum class Op : uint8_t { None, Script, Moves, Probe, Homing, JogStep, JogContinuous, Job, Stopping };
+    enum class Phase : uint8_t { Closed, WaitWelcome, Identify, ReadSettings, ReadEnums, ReadCodes, ReadConfig, ReadParams, Ready };
+    enum class Op : uint8_t { None, Script, Moves, Probe, Homing, JogStep, JogContinuous, Job, Stopping, Recovering };
 
     // A send-response line of a command script
     struct ScriptLine {
@@ -189,6 +206,15 @@ private:
     void onNack(const board::grbl::FirmwareMessage& m, Clock::time_point now);
     void onAlarm(int code);
     void onWelcome(const std::string& text, Clock::time_point now);
+    bool tickBlockedHandshake(Clock::time_point now); // true: the board waits for a reset before it can be identified
+    void tickRecovery(Clock::time_point now);
+    void softReset(Clock::time_point now);            // Our own reset: the next welcome line is expected
+    void stopHoming(Clock::time_point now);
+    void freeHungBoard();
+    void homeFirst(int code);                        // $X refused: the board only accepts homing now
+    void emitStopped(Op prev);                       // Events of a finished stop()
+    void cancelJog(Clock::time_point now);
+    bool jogCancelled(Clock::time_point now);         // At rest after cancelJog(), dropped lines forgotten
     void sendHandshakeLine(const std::string& line);
 
     // Scripts (send-response command sequences)
@@ -208,7 +234,14 @@ private:
     bool   jobIsProgram(size_t virtual_index) const { return virtual_index >= job_.prefix.size(); }
     size_t jobProgramIndex(size_t virtual_index) const { return job_.first_index + (virtual_index - job_.prefix.size()); }
     bool   emitOutputsFor(const ToolpathSegment& s, std::vector<std::string>& lines, bool* sync_needed);
+    double shortestMoveTime(const std::array<double, 4>& from, const std::array<double, 4>& to, double feed_mm_min) const;
+    void   countAirPostflow(const ToolpathSegment& s, double seconds); // Beam on: starts again; off: this much has passed
+    void   queueJobEnd(bool program_end);
+    void   emitSyncPoint();
     void   updateTracker();
+    // The board would trace this arc as the program means it (not a full circle instead of a tiny arc, or the reverse)
+    static bool arcSweepKept(const gcode::ParseResult& prog, size_t first, size_t last, size_t u, size_t v,
+                             const std::array<double, 2>& start_from_center, const std::array<double, 2>& end_from_center);
 
     // Jog feeder
     void pumpJog(Clock::time_point now);
@@ -230,6 +263,10 @@ private:
     Clock::time_point phase_deadline_{};
     bool  welcome_seen_ = false;
     bool  expect_reset_ = false;         // Our own soft reset: the next welcome line is expected
+    bool  alarm_needs_reset_ = false;
+    int         last_alarm_ = 0;            // ALARM:n received since the last reset (0: none)
+    Clock::time_point own_reset_until_{}; // A failed homing cycle resets the board: a welcome line until then is not a restart
+    Clock::time_point watchdog_from_{};   // Silence counts from here (the board was allowed to be silent before)
     Clock::time_point next_poll_{};
     Clock::time_point last_status_{};
     bool  status_since_ack_ = false;
@@ -260,6 +297,9 @@ private:
     std::map<int, std::string> board_alarm_texts_, board_error_texts_;
     std::deque<std::string> codes_queue_;
     char        codes_target_ = 0;       // 'A' (alarms) or 'E' (errors) while a code list is read
+    void showRefused(); // Puts the reasons back into a settings list that was just read
+    bool stepsChanged();
+    bool takeConfig(); // The $CD lines collected become the settings list; false: there were none
     void        readCodesOrParams(Clock::time_point now);
     bool        probe_result_seen_ = false;
     bool        probe_hit_ = false;
@@ -268,7 +308,13 @@ private:
     std::string op_error_;
     std::map<std::string, std::array<double, 4>> params_; // $# answers
     std::vector<std::pair<std::string, std::string>> pending_writes_;
+    int         job_lines_since_query_ = 0;
     bool        settings_after_op_ = false;
+    std::map<std::string, std::string> refused_;    // Settings the board refused, with the reason (kept when all are read again)
+    std::string refused_note_;
+    std::string selection_note_;
+    std::array<double, 4> steps_before_{};          // Steps/mm before a setting was written; steps_check_: compare them
+    bool        steps_check_ = false;
 
     // Job
     JobRequest  job_;
@@ -280,12 +326,17 @@ private:
     bool        job_produce_blocked_ = false; // Reached a sync point or the end
     SyncKind    job_sync_kind_ = SyncKind::ToolChange;
     size_t      job_sync_segment_ = 0;
+    bool        job_sync_from_program_ = false;
+    bool        job_pierce_ready_ = false, job_torch_was_on_ = false;
     uint32_t    job_drain_ticket_ = 0;
     bool        job_drain_acked_ = false;
     bool        job_held_ = false;
     std::array<double, 4> job_pos_{};     // App machine position after the last produced move
     uint8_t     job_outputs_ = 0xFF;      // Logical outputs emitted (0xFF = unknown)
+    double      job_air_left_s_ = 0.0;    // Air post-flow still to come after the lines produced so far
+    bool        job_air_programmed_ = false; // The program itself has the air on (M8), not only auto air assist
     uint16_t    job_rpm_ = 0;
+    double      job_laser_power_s_ = -1.0; // Beam on: its S value, sent with the next cutting move (-1 = off)
     bool        job_laser_s_set_ = false; // The job has programmed an S word (laser power from S, S0 = off)
     std::map<uint32_t, bool> acked_tickets_;
     std::deque<SentMove> sent_moves_;
@@ -297,6 +348,8 @@ private:
     // Stop sequence
     enum class StopPhase : uint8_t { HoldWait, ResetWait, Resync } stop_phase_ = StopPhase::HoldWait;
     Clock::time_point stop_deadline_{};
+    Clock::time_point stop_hold_at_{};    // Feed hold of stop(): older status reports do not count
+    enum class RecoverPhase : uint8_t { ResetWait, StatusWait, Unlock } recover_phase_ = RecoverPhase::ResetWait;
     bool        stop_from_job_ = false;
 
     // Jog
@@ -304,8 +357,11 @@ private:
     std::array<double, 4> jog_dir_{};       // Unit direction of the active jog
     double      jog_speed_ = 0.0;
     double      jog_sent_ = 0.0;            // Distance sent along jog_dir_
+    std::array<double, 4> jog_sent_axis_{}; // The same per axis, as the rounded numbers sent
     std::array<double, 4> jog_start_{};
     bool        jog_cancelling_ = false;
+    bool        jog_blocked_ = false;       // The board refused a line in jog_dir_: no more until the control is released
+    bool        full_report_due_ = false;   // grblHAL: ask once for every field (which axes are homed)
     Clock::time_point jog_report_time_{};
     uint32_t    jog_step_ticket_ = 0;
     bool        jog_step_acked_ = false;
@@ -313,9 +369,9 @@ private:
     // Overrides
     float ov_feed_target_ = 100.0f, ov_spindle_target_ = 100.0f;
     int   ov_feed_expected_ = 100, ov_spindle_expected_ = 100;
-    int   ov_rapid_target_ = 100;
+    int   ov_rapid_target_ = 100;         // Follows the board (its own buttons), except after a reset
     bool  ov_rapid_dirty_ = false;
-    Clock::time_point ov_last_send_{};
+    Clock::time_point ov_last_send_{}, ov_rapid_sent_at_{};
 
     // Pending manual outputs (sent when the board is idle)
     bool          outputs_pending_ = false;
@@ -341,7 +397,12 @@ private:
     bool     job_vfd_on_ = false, job_vfd_ccw_ = false;
     uint16_t job_vfd_rpm_ = 0;
     Op       stop_prev_op_ = Op::None;
-    Clock::time_point jog_cancel_at_{};
+    Clock::time_point jog_cancel_at_{};       // The last cancel sent
+    Clock::time_point jog_cancel_first_{};    // The first one of this stop
+    Clock::time_point hold_at_{};             // Feed hold of the running job
+    bool     hold_hung_told_ = false;
+    Clock::time_point last_move_at_{};        // The reported position changed
+    Op       recover_from_ = Op::None;         // The recovery frees a board that hung in this jog or stop
     Clock::time_point script_line_sent_at_{};
 };
 

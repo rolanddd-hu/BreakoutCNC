@@ -183,10 +183,14 @@ std::vector<SettingItem> parseFluidNcConfig(const std::vector<std::string>& line
         if (body[0] == '#' || body[0] == '-' || body[0] == '[' || body[0] == '<' || body == "ok") continue;
         const size_t colon = body.find(':');
         if (colon == std::string::npos) continue;
-        const std::string key = body.substr(0, colon);
+        std::string key = body.substr(0, colon);
         std::string value = body.substr(colon + 1);
         while (!value.empty() && value.front() == ' ') value.erase(value.begin());
         while (!stack.empty() && stack.back().first >= indent) stack.pop_back();
+        // FluidNC 4 lists the axes as X, Y, Z..., FluidNC 3 as x, y, z... The board takes both
+        if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z' && !stack.empty() && stack.back().second == "axes") {
+            key[0] = static_cast<char>(key[0] - 'A' + 'a');
+        }
         if (value.empty()) {
             stack.push_back({indent, key});
             continue;

@@ -1,0 +1,30 @@
+# Dual-motor gantry
+keywords: gantry dual motor two motors slave slaved slaving a axis follows master square squaring second motor
+
+If an axis has two motors, the A output can drive the second one. The list is at the bottom of the **Motors** section.
+
+image: motors_gantry.png
+@ 10,15,407,23 | left | None | A is an axis of its own, for example a rotary table.
+@ 10,61,407,23 | left | A follows Y | The usual choice for a gantry with a motor on each side.
+@ 4,114,420,29 | left | The selection | Click it to open the list.
+@ 10,38,407,23 | right | A follows X | For a gantry that moves in X.
+@ 10,84,407,23 | right | A follows Z | For a Z axis with two screws.
+
+## What changes when A follows an axis
+
+- The A motor makes every step of its master axis.
+- A disappears from the readout and the jog pads. It is zeroed, homed and jogged with its master.
+- The gantry moves at most at the lower **Max Speed** of the two motors.
+
+## Set it up
+
++ Choose the axis that A follows.
++ Give A the same Steps/mm, Max Speed and Acceleration as its master axis.
++ Jog slowly for a short distance. When the motors work against each other, stop at once and change **Dir Invert** of A.
++ With a home switch on each side, turn on **Square the gantry when homing** under Settings, Limits & Homing.
+
+warning: Two motors that run against each other can bend the gantry. Make the first test with a low jog speed.
+
+note: This is for the RNR board. GRBL-family boards drive the second motor themselves, set in their firmware.
+
+see: motors/axis, limits/gantry

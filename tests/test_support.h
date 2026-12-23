@@ -232,6 +232,7 @@ public:
     void frameBoundingBox() override {}
     void setAirAssist(bool enabled) override { telemetry_.laser_air_assist_active = enabled; }
     void setRedPointer(bool enabled) override { telemetry_.laser_red_pointer_active = enabled; }
+    void zeroWorkAtRedDot() override {}
 
     bool runScriptString(const std::string&, bool) override { return true; }
     bool runScriptFile(const std::string&, bool) override { return true; }

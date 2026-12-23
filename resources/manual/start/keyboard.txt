@@ -1,0 +1,34 @@
+# Keyboard
+keywords: keyboard keys shortcut hotkey f1 f11 f12 esc escape arrows page up page down home end shift ctrl enter jog
+
+Everything can be done with the mouse. These keys are faster.
+
+## Always
+
+= `Esc` | **Emergency stop**, wherever the cursor is. Only at rest it first closes an open list or this manual, or leaves a text field.
+= `F1` | Open and close this manual
+= `F11` | Full screen on and off
+= `F12` | Show drawing and USB times, for reports about a slow PC
+
+## Jog
+
+= `Left` / `Right` | X- / X+
+= `Down` / `Up` | Y- / Y+
+= `Page Down` / `Page Up` | Z- / Z+
+= `End` / `Home` | A- / A+ (BreakoutMill, when A is an axis of its own)
+= `Shift` + a jog key | Maximum speed of the axis
+= `Ctrl` + a jog key | One step of the size chosen under **STEP INCREMENT**
+
+The jog keys do nothing while you type in a field, while a dialog is open or while this manual has the focus. Click the main window once and they work again.
+
+## MDI
+
+= `Enter` | Go to the MDI line. A second `Enter` sends the command.
+= `Up` / `Down` in the MDI line | Commands you sent before
+
+## In this manual
+
+= `Page Up` / `Page Down` | Scroll the page
+= `Esc` | Clear the search or close the manual, while the machine stands still
+
+see: dro/jog_continuous, dro/jog_step, program/mdi

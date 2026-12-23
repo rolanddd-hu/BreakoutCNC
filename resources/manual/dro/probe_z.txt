@@ -1,0 +1,26 @@
+# Probe Z
+keywords: probe z touch off touch-off plate tool setter thickness surface workpiece metal zero height
+
+**PROBE Z** finds the Z zero for you: the tool moves down until it touches a plate or the workpiece, and the application sets Z.
+
+image: dro_probe_z.png
+@ 187,90,270,29 | right | Plate thickness | Measure your touch plate and enter it here once.
+@ 8,164,523,38 | left | Probe with Z plate | The plate lies on the workpiece. Z 0 is then the surface **under** the plate.
+@ 8,283,523,32 | left top 4 | Cancel | Closes the dialog. Nothing moves.
+@ 8,216,523,38 | right | Probe on the workpiece | Only for metal that is connected to the probe input. Z 0 is where the tool touches.
+
+## How to use it
+
++ Connect the probe and touch the plate to the tool by hand: the probe input at the bottom of the window must turn on.
++ Move the tool a few millimetres above the plate or the workpiece.
++ Press **PROBE Z**, check the plate thickness and choose one of the two methods.
++ The tool goes down until it touches, lifts, touches again slowly and lifts clear.
++ Take the plate and the clip away before you start the spindle.
+
+warning: The spindle must be off. If the probe is not connected, the tool does not stop at the plate. Test the input first, every time.
+
+## Settings it uses
+
+Speeds, search distance and lift are under Settings, Probe Settings. The probing stops with a message when there is no contact within the search distance, or when the probe already has contact at the start.
+
+see: probe/settings, probe/probe_z, tools/table, dro/position

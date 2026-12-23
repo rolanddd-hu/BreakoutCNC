@@ -1,0 +1,48 @@
+# Problems and solutions
+keywords: trouble problem help error does not work solution faq nothing moves wrong direction distance not found greyed out refused stuck slow
+
+Look for what you see. The buttons at the end lead to the pages with the details.
+
+## Nothing moves
+
+= E-STOP is shown | Press **RESET E-STOP**. If that does not help, an E-stop or limit input is active. Look at the strip at the bottom and the red box.
+= HOME ALL is gray | Do the *End Stop Check* in *Limits & Homing*. It is needed again after a change of an input.
+= CYCLE START does nothing | Read the red messages above the program lines.
+= The readout moves, the machine does not | **Simulator Mode** is on, or the drives have no power.
+= Program waits after M3 | The spindle is still starting (see *Spindle start and stop times*), or **Wait Arc OK** waits for the arc.
+
+## A program is refused
+
+= Uses machine coordinates, not homed | Home the machine. Without home switches turn off **Require homing for G53 / G28 / G30**.
+= Leaves the soft limits | Is the work zero right? Compare **Part Bounds** with the travel of the machine.
+= Not supported | The line contains a command that BreakoutCNC does not know. Choose the Mach3 post processor in your CAM program.
+= G43 is ignored | Choose a **Tool Length Mode** in the section *Tool Table*.
+
+## It moves wrongly
+
+= Wrong direction | Tick or untick **Dir Invert** of the axis under *Motors*.
+= Wrong distance | Do the **Steps/mm Calibration**. Exactly half or double: look at the microstep switches of the drive.
+= 25.4 times too big or small | Millimetres and inches are mixed up. The program needs `G21` or `G20`.
+= Loses position | Lower speed and acceleration. Check the coupling and the current of the drive.
+= Corners are round | Lower the **Corner tolerance**.
+
+## Inputs and probe
+
+= An input is on although nothing is pressed | Change **Active Low** of this input.
+= The probe does not stop | Touch the plate with the clip by hand. The lamp of the probe input must light up. Do this before every use.
+= Limit alarm, the machine stands on the switch | **LIMIT OVERRIDE**, reset, then jog away slowly.
+
+## Connection
+
+= Board not found | Other cable, other USB port, no hub. Is another CNC program open?
+= Serial port busy | Only one program can use a port. Close the other one.
+= Stops in the middle | Often interference: keep the USB cable short and away from the spindle cable.
+= Linux: no access to the board | Add the udev rule from the README, then plug the board in again.
+
+## The program itself
+
+= Slow display | Raise **Detail** above the drawing. `F12` shows where the time goes.
+= Settings are lost | The folder of the application must be writable. Do not put it under `C:\Program Files`.
+= macOS says it is damaged | Run `xattr -dr com.apple.quarantine` with the folder once.
+
+see: start/status, dro/alarm, program/check, connection/board, help/diagnostics

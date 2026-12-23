@@ -1,5 +1,6 @@
 #pragma once
 #include "core/controller/motion_controller.h"
+#include "ui_common/keyboard_jog.h"
 #include "ui_common/macro_button.h"
 #include "imgui.h"
 #include <array>
@@ -14,7 +15,7 @@ class DroAndJogPanel {
 public:
     DroAndJogPanel() = default;
 
-    // Render X/Y/Z (and optional A) DRO readouts + manual jogging pad + optional 2x2 Cycle Control Grid
+    // Render X/Y/Z (and optional A, hidden while it follows another axis) DRO readouts + manual jogging pad + optional 2x2 Cycle Control Grid
     void render(
         core::IMotionController& controller,
         const core::TelemetrySnapshot& telemetry,
@@ -34,15 +35,15 @@ public:
     float getRenderedHeight() const noexcept { return rendered_height_; }
     float getMaxHeight() const noexcept { return max_height_; }
     float getMinHeight() const noexcept { return min_height_; }
-    int   getKeyboardAxisDir(size_t axis) const noexcept { return (axis < 4) ? kb_axis_active_[axis] : 0; }
+    int   getKeyboardAxisDir(size_t axis) const noexcept { return keyboard_jog_.axisDir(axis); }
 
     void setOnConfigChanged(std::function<void()> cb) { on_config_changed_ = std::move(cb); }
 
 private:
     MacroColorMenu cp_color_menu_; // "Button Color" in the pinned macro buttons' right-click menu
     // Keyboard jogging: Arrow Left/Right = X-/X+, Arrow Up/Down = Y+/Y-, PgUp/PgDn = Z+/Z-, Home/End = A+/A-
-    // (A only while it is an independent axis). Called every frame from render(). Supports simultaneous
-    // multi-axis motion.
+    // (A only while it is an independent axis). Shift held: at the maximum speed of the axis instead of the Jog Speed
+    // setting. Called every frame from render(). Supports simultaneous multi-axis motion.
     void handleKeyboardJog(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry);
 
     bool  step_jog_mode_    = false;
@@ -54,7 +55,8 @@ private:
     float max_height_       = 620.0f;
     float min_height_       = 350.0f;
     float allocated_height_ = -1.0f;
-    std::array<int, 4> kb_axis_active_{0, 0, 0, 0}; // -1 = negative jog, 0 = idle, +1 = positive jog per axis
+    KeyboardJog keyboard_jog_;
+    void renderJogSpeedTooltip(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry) const;
     bool  a_jog_enabled_    = false; // A shown and not slaved to another axis (set by render())
 
     // Virtual Analog Joystick state (X/Y cross, and the Z and A pills for continuous drag)

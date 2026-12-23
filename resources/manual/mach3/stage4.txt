@@ -1,0 +1,21 @@
+# Machine test 4: switches
+keywords: machine test stage 4 switch probe trigger in1 in12 press verified home limit
+
+Now each switch is pressed once by hand. **Nothing moves.**
+
+image: mach3_stage4.png
+@ 27,230,646,24 | left | Inputs | The one you press lights up.
+@ 23,258,420,20 | right | Simulator | Without a machine you click them instead.
+@ 27,299,272,27 | left | Done | When every switch has reacted.
+@ 573,99,179,26 | right top 4 | Stage 4 | Blue: this stage.
+
+## How to do it
+
++ Press each home and limit switch by hand, one after the other.
++ Touch the plate with the clip of the probe.
++ Compare: does the input that lights up belong to this switch?
++ Press the green button when all of them work.
+
+No light? Check the cable and the number of the input under Settings, *Limits & Homing*.
+
+see: mach3/stage5, limits/endstops

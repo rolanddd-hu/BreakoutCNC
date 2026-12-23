@@ -11,7 +11,7 @@
 namespace rnr::core::motion {
 
 struct GcodeDialect {
-    size_t      max_line_chars = 80;
+    size_t      max_line_chars = 79;
     int         xyz_decimals = 3;
     int         ijk_decimals = 4;
     int         feed_decimals = 0;

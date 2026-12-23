@@ -6,6 +6,16 @@ namespace rnr::core {
 
 using namespace mc_detail;
 
+namespace {
+// A probe move the board does not run (any more) is over: motion is sent at most 75 ms ahead, reports come every 50 ms
+constexpr auto kProbeStallTimeout = std::chrono::milliseconds(250);
+constexpr auto kProbeStartTimeout = std::chrono::milliseconds(1000); // Before its first step
+constexpr int  kCounterSlackSteps = 2;                               // Rounding of positions to steps
+
+// Longest move to get off a home switch (mm)
+double backOffTravelMm(const AxisConfig& ax) { return std::min(25.0, ax.home_pulloff_mm * 2.0 + 5.0); }
+} // namespace
+
 SliceBackend::SliceBackend(MachineController& mc) : mc_(mc) {}
 
 void SliceBackend::processBoardReportLocked(bool got_report, const board::BoardStatus& rep, bool usb_open_now) {
@@ -61,7 +71,10 @@ void SliceBackend::processBoardReportLocked(bool got_report, const board::BoardS
         if (board_idle) {
             double max_diff_mm = 0.0;
             bool step_mismatch = false;
+            const bool a_slaved = mc_.config_.gantryMasterAxis() >= 0;
             for (size_t a = 0; a < 4; ++a) {
+                // A slaved A motor has no commanded position of its own: its master's counter is the one that counts
+                if (a == 3 && a_slaved) continue;
                 const auto spm = mc_.config_.axes[a].steps_per_mm;
                 const int32_t cmd = static_cast<int32_t>(std::llround(mc_.telemetry_.machine_pos_mm[a] * spm));
                 if (std::abs(static_cast<int64_t>(rep.live_steps[a]) - cmd) > 1) {
@@ -72,8 +85,7 @@ void SliceBackend::processBoardReportLocked(bool got_report, const board::BoardS
             if (!feedback_validated_) {
                 if (!step_mismatch) feedback_validated_ = true;
             } else if (step_mismatch) {
-                std::array<double, 4> m{};
-                for (size_t a = 0; a < 4; ++a) m[a] = static_cast<double>(rep.live_steps[a]) / mc_.config_.axes[a].steps_per_mm;
+                const std::array<double, 4> m = machineFromStepsLocked(rep.live_steps);
                 mc_.telemetry_.machine_pos_mm = m;
                 for (size_t a = 0; a < 4; ++a) mc_.telemetry_.work_pos_mm[a] = m[a] - mc_.telemetry_.work_offset_mm[a];
                 last_sent_target_valid_ = false;
@@ -142,6 +154,10 @@ bool SliceBackend::sendQueuedSliceLocked() {
         mc_.telemetry_.state = ControllerState::PausedHold;
         mc_.manual_spindle_requested_ = false;
         hold_needs_replan_ = false;
+        if (mc_.air_off_at_ != Clock::time_point{}) { // Laser: the air as at this stop, not as in the last cut
+            mc_.telemetry_.outputs_bitmask = static_cast<uint8_t>((mc_.telemetry_.outputs_bitmask & ~core::OutputBit::OUT3_FloodCoolant) |
+                                                                  (next_slice.slice.outputs_mask & core::OutputBit::OUT3_FloodCoolant));
+        }
         mc_.telemetry_.axis_vel_mm_min = {0.0, 0.0, 0.0, 0.0};
         mc_.telemetry_.active_segment_index    = next_slice.segment_index;
         mc_.telemetry_.active_gcode_line_index = next_slice.gcode_line;
@@ -204,10 +220,6 @@ bool SliceBackend::sendQueuedSliceLocked() {
                     mc_.board_->setSpindlePwm(duty, mc_.config_.limit_override);
                 }
             }
-            if (mc_.config_.laser.auto_air_assist) {
-                next_slice.slice.outputs_mask |= core::OutputBit::OUT3_FloodCoolant;
-                mc_.air_postflow_timer_s_ = mc_.config_.laser.air_postflow_s;
-            }
         } else {
             mc_.telemetry_.live_laser_power_pct = 0.0f;
             if (mc_.last_sent_laser_pwm_duty_ != 0) {
@@ -215,14 +227,6 @@ bool SliceBackend::sendQueuedSliceLocked() {
                 mc_.telemetry_.spindle_pwm_duty = 0;
                 if (hw) {
                     mc_.board_->setSpindlePwm(0, mc_.config_.limit_override);
-                }
-            }
-            if (mc_.config_.laser.auto_air_assist) {
-                if (mc_.air_postflow_timer_s_ > 0.0) {
-                    mc_.air_postflow_timer_s_ -= kDtSec;
-                    next_slice.slice.outputs_mask |= core::OutputBit::OUT3_FloodCoolant;
-                } else {
-                    next_slice.slice.outputs_mask &= ~core::OutputBit::OUT3_FloodCoolant;
                 }
             }
         }
@@ -252,6 +256,8 @@ bool SliceBackend::sendQueuedSliceLocked() {
                 const int32_t dsteps = static_cast<int32_t>(std::llround(actual_dz * mc_.config_.axes[2].steps_per_mm));
                 mc_.telemetry_.thc_z_offset_mm += static_cast<double>(dsteps) / mc_.config_.axes[2].steps_per_mm;
                 next_slice.slice.delta_steps[2] += dsteps;
+                // A slaved to Z must make the THC steps too, or the two Z motors drift apart
+                if (mc_.config_.gantryMasterAxis() == 2) next_slice.slice.delta_steps[3] += dsteps;
             }
         }
     }
@@ -285,6 +291,11 @@ bool SliceBackend::sendQueuedSliceLocked() {
         mc_.telemetry_.machine_pos_mm[a] += delta_mm;
         mc_.telemetry_.work_pos_mm[a]     = mc_.telemetry_.machine_pos_mm[a] - mc_.telemetry_.work_offset_mm[a];
         mc_.telemetry_.axis_vel_mm_min[a] = std::abs(delta_mm) / kDtSec * 60.0;
+    }
+    mc_.syncSlavedAxisLocked();
+    if (mc_.telemetry_.state == ControllerState::Homing && homing_phase_ == HomingPhase::SquareFinish) {
+        const size_t lone = square_motors_ == HomingMotors::SlaveOnly ? 3 : static_cast<size_t>(active_homing_axis_);
+        square_lone_steps_ += next_slice.slice.delta_steps[lone];
     }
 
     last_sent_target_       = next_slice.target_pos_mm;
@@ -336,7 +347,7 @@ void SliceBackend::finishQueueLocked() {
             resume_after_hold_ = false;
             hold_needs_replan_ = false;
             const size_t seg = last_sent_program_segment_valid_ ? last_sent_program_segment_ : mc_.telemetry_.active_segment_index;
-            rebuildPlannedSlicesLocked(seg, last_sent_from_program_);
+            rebuildPlannedSlicesLocked(seg, last_sent_from_program_ ? JobStartMode::InPlace : JobStartMode::Approach);
             mc_.telemetry_.state = slice_queue_.empty() ? ControllerState::Idle : ControllerState::RunningGCode;
         }
         return;
@@ -367,9 +378,14 @@ void SliceBackend::finishQueueLocked() {
     }
     if (mc_.telemetry_.state == ControllerState::RunningGCode || mc_.telemetry_.state == ControllerState::DwellPierce) {
         if (mc_.program_->ends_with_program_end) {
-            // M2 / M30: coolant and spindle direction off as well (the spindle is switched off above)
-            mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT2_SpindleDir | core::OutputBit::OUT3_FloodCoolant |
-                                            core::OutputBit::OUT4_MistCoolant);
+            // M2 / M30: coolant and spindle direction off as well (the spindle is switched off above). The air of a laser
+            // goes off after its post-flow (laserAirPostflowTickLocked)
+            mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT2_SpindleDir | core::OutputBit::OUT4_MistCoolant);
+            if (Clock::now() >= mc_.air_off_at_) {
+                mc_.telemetry_.outputs_bitmask &= ~core::OutputBit::OUT3_FloodCoolant;
+                mc_.telemetry_.laser_air_assist_active = false;
+            }
+            air_programmed_ = false;
         }
         mc_.telemetry_.active_segment_index    = mc_.program_->segments.size();
         mc_.telemetry_.segment_progress_0_to_1 = 1.0f;
@@ -404,6 +420,7 @@ void SliceBackend::runMotionTickLocked(bool gcode_running) {
     } else if (s == ControllerState::Probing) {
         probingTickLocked();
         if (mc_.telemetry_.state != ControllerState::Probing || slice_queue_.empty()) return;
+        if (!armPendingProbeLocked()) return;
     }
 
     refillJobQueueLocked();
@@ -424,7 +441,34 @@ void SliceBackend::runMotionTickLocked(bool gcode_running) {
         const auto& front = slice_queue_.front();
         const bool front_requires_spindle = (front.slice.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0;
         const bool job_now = (mc_.telemetry_.state == ControllerState::RunningGCode || mc_.telemetry_.state == ControllerState::DwellPierce);
+        if (job_now && front.is_touch_off) {
+            // Plasma: find the sheet before the torch goes on. The board must have run everything sent before
+            // and have reported its position since
+            if (hw && !(in_flight_seqs_.empty() && Clock::now() > board_busy_until_ + 2 * kTickInterval &&
+                        last_report_time_ > board_busy_until_ + kTickInterval)) break;
+            if (hw) closeProgramRunLocked();
+            const size_t segment   = front.segment_index;
+            const bool   approach  = !front.from_program;
+            const double machine_z = front.target_pos_mm[2] + mc_.job_frame_.workspace_offsets[mc_.job_frame_.plan_workspace][2];
+            slice_queue_.clear();
+            job_planner_.reset(); // The job is planned again from here once the sheet is known
+            last_sent_program_segment_valid_ = false;
+            last_sent_from_program_ = false;
+            last_sent_speed_mm_s_   = 0.0;
+            program_outputs_sent_   = 0xFFFF;
+            mc_.beginPierceTouchOffLocked(segment, machine_z, approach);
+            break;
+        }
         const bool program_slice = job_now || (front.is_hold_decel && mc_.telemetry_.state == ControllerState::PausedHold);
+        if (front.is_program_stop) {
+            // M0 / M1: spindle, torch and beam go off at the stop, once the board has finished the last move. A spindle with
+            // a ramp-down time stays enabled until it has run down (updateSpindleLocked switches it off then)
+            if (hw && !(in_flight_seqs_.empty() && Clock::now() > board_busy_until_ + 2 * kTickInterval)) break;
+            if (mc_.config_.spindle_ramp_down_s <= 0.01) {
+                slice_queue_.front().slice.outputs_mask &= ~core::OutputBit::OUT1_TorchOrSpindle;
+            }
+        }
+        if (program_slice) laserAirMaskLocked(slice_queue_.front());
 
         // Plasma: wait for Arc OK before moving once the torch is lit
         if (job_now && !mc_.config_.is_mill && mc_.config_.operation_mode == OperationMode::Plasma &&
@@ -443,7 +487,17 @@ void SliceBackend::runMotionTickLocked(bool gcode_running) {
             if (hw) prepareProgramRunLocked(front.slice.outputs_mask, false); // Spindle on while it spins up
             break;
         }
-        if (hw && program_slice && !prepareProgramRunLocked(front.slice.outputs_mask, true)) {
+        // Laser: air first, then the beam
+        if (job_now && laserAirPreflowLocked(front, hw)) break;
+        if (hw && front.is_hold_decel && program_slice && program_outputs_sent_ != front.slice.outputs_mask) {
+            // A feed hold switched the torch / spindle off: the slow-down goes on without a stop for it. Waiting for
+            // rest here stopped the axes at once, and closing the run set the old outputs (torch on) again
+            mc_.setBoardOutputsLocked(front.slice.outputs_mask, mc_.config_.limit_override);
+            program_outputs_sent_ = front.slice.outputs_mask;
+        }
+        const bool only_air_off = hw && program_slice && laserAirOffOnTheWayLocked(front.slice.outputs_mask);
+        if (hw && program_slice &&
+            !prepareProgramRunLocked(only_air_off ? static_cast<uint8_t>(program_outputs_sent_) : front.slice.outputs_mask, true)) {
             break; // Waiting for the board to come to rest before switching outputs or starting a run
         }
         if (hw && boardBufferFullLocked()) break; // Real time: the board has enough motion queued
@@ -506,6 +560,95 @@ bool SliceBackend::prepareProgramRunLocked(uint8_t outputs_mask, bool arm) {
     return true;
 }
 
+bool SliceBackend::laserAirPreflowLocked(const planner::PlannedSlice& front, bool hw) {
+    const auto& cfg = mc_.config_;
+    auto& t = mc_.telemetry_;
+    const bool beam = (front.slice.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0 && !front.is_hold_decel;
+    if (!beam || cfg.is_mill || cfg.operation_mode != OperationMode::Laser || !cfg.laser.auto_air_assist || t.dry_run_mode) {
+        air_preflow_active_ = false;
+        return false;
+    }
+    if (!air_preflow_active_) {
+        // Still on (post-flow of the last cut, or switched on by hand): there is pressure at the nozzle
+        if ((t.outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) != 0 || !(cfg.laser.air_preflow_s > 0.0f)) return false;
+        air_preflow_active_ = true;
+        air_preflow_end_    = {};
+    }
+    const uint8_t air_only = static_cast<uint8_t>((front.slice.outputs_mask & ~core::OutputBit::OUT1_TorchOrSpindle) |
+                                                  core::OutputBit::OUT3_FloodCoolant);
+    t.axis_vel_mm_min        = {0.0, 0.0, 0.0, 0.0};
+    t.active_segment_index   = front.segment_index;
+    t.active_gcode_line_index = front.gcode_line;
+    if (hw) {
+        prepareProgramRunLocked(air_only, false);
+        if (program_outputs_sent_ != air_only) return true; // The board must come to rest first
+    }
+    t.outputs_bitmask         = air_only;
+    t.torch_or_spindle_on     = false;
+    t.laser_air_assist_active = true;
+    const auto now = Clock::now();
+    if (air_preflow_end_ == Clock::time_point{}) {
+        air_preflow_end_ = now + std::chrono::milliseconds(std::lround(cfg.laser.air_preflow_s * 1000.0f));
+    }
+    if (now < air_preflow_end_) return true;
+    air_preflow_active_ = false;
+    return false;
+}
+
+// Auto air assist: the air is on in every cut and for the post-flow time after the beam
+void SliceBackend::laserAirMaskLocked(planner::PlannedSlice& front) {
+    const auto& cfg = mc_.config_;
+    if (cfg.is_mill || cfg.operation_mode != OperationMode::Laser || !cfg.laser.auto_air_assist || mc_.telemetry_.dry_run_mode) return;
+    if (front.from_program && front.segment_index < mc_.program_->segments.size()) {
+        air_programmed_ = (mc_.program_->segments[front.segment_index].outputs_mask & core::OutputBit::OUT3_FloodCoolant) != 0;
+    }
+    const auto now = Clock::now();
+    const bool beam = (front.slice.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0;
+    if (beam) mc_.air_off_at_ = now + std::chrono::milliseconds(std::lround(cfg.laser.air_postflow_s * 1000.0f));
+    if (beam || now < mc_.air_off_at_) front.slice.outputs_mask |= core::OutputBit::OUT3_FloodCoolant;
+}
+
+// Only the air goes off, on the way to the next cut: the axes do not stop for it. The board gets the command once it has run
+// the slices that still have the air on. true: that is still to come
+bool SliceBackend::laserAirOffOnTheWayLocked(uint8_t outputs_mask) {
+    const uint16_t with_air = static_cast<uint16_t>(outputs_mask | core::OutputBit::OUT3_FloodCoolant);
+    if (mc_.air_off_at_ == Clock::time_point{} || !program_run_open_ || program_outputs_sent_ != with_air ||
+        outputs_mask == with_air || (outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0) {
+        air_command_at_ = {};
+        return false;
+    }
+    if (air_command_at_ == Clock::time_point{}) air_command_at_ = board_busy_until_;
+    if (Clock::now() < air_command_at_) return true;
+    air_command_at_ = {};
+    mc_.setBoardOutputsLocked(outputs_mask, mc_.config_.limit_override);
+    program_outputs_sent_ = outputs_mask;
+    return false;
+}
+
+// The time runs from the moment the beam goes off, whatever the reason. While a program runs its slices switch the air off,
+// at a stop (M0, tool change) and after the end this does
+void SliceBackend::laserAirPostflowTickLocked() {
+    if (mc_.air_off_at_ == Clock::time_point{}) return;
+    auto& t = mc_.telemetry_;
+    const auto now = Clock::now();
+    if ((t.outputs_bitmask & core::OutputBit::OUT1_TorchOrSpindle) != 0) {
+        mc_.air_off_at_ = now + std::chrono::milliseconds(std::lround(mc_.config_.laser.air_postflow_s * 1000.0f));
+        return;
+    }
+    if (now < mc_.air_off_at_ || t.state == ControllerState::RunningGCode || t.state == ControllerState::DwellPierce) return;
+    if (t.state == ControllerState::PausedHold && (hold_needs_replan_ || hold_decel_active_)) return; // Feed hold: until it goes on
+    mc_.air_off_at_ = {};
+    if (air_programmed_ || (t.outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0) return;
+    const uint8_t keep = static_cast<uint8_t>(~core::OutputBit::OUT3_FloodCoolant);
+    t.outputs_bitmask &= keep;
+    t.laser_air_assist_active = false;
+    if (t.state != ControllerState::PausedHold) {
+        for (auto& s : slice_queue_) s.slice.outputs_mask &= keep; // A move by hand that was planned meanwhile
+    }
+    if (program_outputs_sent_ <= 0xFF) program_outputs_sent_ &= keep; // Closing the run sets these again
+    if (mc_.outputsLiveLocked()) mc_.setBoardOutputsLocked(t.outputs_bitmask, mc_.config_.limit_override);
+}
+
 void SliceBackend::closeProgramRunLocked() {
     if (!program_run_open_) return;
     program_run_open_ = false;
@@ -516,7 +659,7 @@ void SliceBackend::closeProgramRunLocked() {
     }
 }
 
-void SliceBackend::rebuildPlannedSlicesLocked(size_t start_from_segment, bool resume_in_place) {
+void SliceBackend::rebuildPlannedSlicesLocked(size_t start_from_segment, JobStartMode mode) {
     slice_queue_.clear();
     job_planner_.reset();
     const auto& segs = mc_.program_->segments;
@@ -527,13 +670,15 @@ void SliceBackend::rebuildPlannedSlicesLocked(size_t start_from_segment, bool re
     mc_.job_frame_ = mc_.jobFrameLocked();
     size_t program_first = start_from_segment;
     std::array<double, 4> plan_start{};
-    std::vector<ToolpathSegment> prefix = mc_.buildJobPrefixLocked(start_from_segment, resume_in_place, program_first, plan_start);
+    std::vector<ToolpathSegment> prefix = mc_.buildJobPrefixLocked(start_from_segment, mode, program_first, plan_start);
 
     planner::PlannerOptions opts;
     opts.feed_override_pct       = mc_.telemetry_.feed_override_pct;
     opts.pierce_delay_override_s = mc_.telemetry_.pierce_delay_override_s;
     opts.dry_run_no_torch        = mc_.telemetry_.dry_run_mode;
     opts.slice_dt_sec            = kDtSec;
+    opts.touch_off_before_pierce = mc_.touchOffBeforePierceLocked();
+    opts.pierce_ready            = mc_.job_pierce_ready_;
     job_planner_ = std::make_unique<planner::StreamingPlanner>(mc_.config_, plan_start, opts, mc_.job_frame_);
     queued_feed_override_pct_ = opts.feed_override_pct;
     job_planner_->setSource(std::move(prefix),
@@ -555,8 +700,8 @@ void SliceBackend::replanFromQueueTailLocked() {
     if (!job_planner_ || hold_decel_active_ || slice_queue_.size() <= kOverrideKeepSlices) return;
     const auto& last = slice_queue_[kOverrideKeepSlices - 1];
     const auto& prev = slice_queue_[kOverrideKeepSlices - 2];
-    if (last.is_dwell || last.is_tool_change || last.is_program_stop || last.is_hold_decel || !last.from_program ||
-        prev.is_dwell || prev.is_tool_change || prev.is_program_stop || !prev.from_program) {
+    if (last.is_dwell || last.is_tool_change || last.is_program_stop || last.is_touch_off || last.is_hold_decel || !last.from_program ||
+        prev.is_dwell || prev.is_tool_change || prev.is_program_stop || prev.is_touch_off || !prev.from_program) {
         return;
     }
     if (last.segment_index >= mc_.program_->segments.size()) return;
@@ -582,6 +727,8 @@ void SliceBackend::replanFromQueueTailLocked() {
     opts.pierce_delay_override_s = mc_.telemetry_.pierce_delay_override_s;
     opts.dry_run_no_torch        = mc_.telemetry_.dry_run_mode;
     opts.slice_dt_sec            = kDtSec;
+    opts.touch_off_before_pierce = mc_.touchOffBeforePierceLocked();
+    opts.pierce_ready            = (last.slice.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0; // In a cut
     auto np = std::make_unique<planner::StreamingPlanner>(mc_.config_, last.target_pos_mm, opts, mc_.job_frame_);
     np->setSource({rem}, std::shared_ptr<const std::vector<ToolpathSegment>>(mc_.program_, &mc_.program_->segments),
                   last.segment_index + 1, true);
@@ -637,6 +784,7 @@ bool SliceBackend::settledLocked() const {
 void SliceBackend::stopMotionForEventLocked() {
     slice_queue_.clear();
     job_planner_.reset();
+    probe_arm_pending_ = false;
     if (mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode) {
         mc_.board_->cancelMotion();
         in_flight_seqs_.clear();
@@ -649,6 +797,10 @@ void SliceBackend::stopMotionForEventLocked() {
 bool SliceBackend::homeSwitchActiveLocked(size_t axis) const {
     const auto& ax = mc_.config_.axes[axis];
     if (mc_.telemetry_.simulator_mode) {
+        // The slaved A motor has the position of its master: both simulated switches trigger together
+        if (axis == 3 && mc_.config_.gantryMasterAxis() >= 0) {
+            return homeSwitchActiveLocked(static_cast<size_t>(mc_.config_.gantryMasterAxis()));
+        }
         // Simulated home switch located at machine zero
         return ax.homing_dir_negative ? (mc_.telemetry_.machine_pos_mm[axis] <= 0.0)
                                       : (mc_.telemetry_.machine_pos_mm[axis] >= 0.0);
@@ -684,20 +836,31 @@ void SliceBackend::startNextHomingAxisLocked() {
         return;
     }
 
+    const bool square = mc_.config_.squaresOnHoming(static_cast<int>(idx));
+    if (square && !mc_.telemetry_.simulator_mode && !mc_.config_.gantrySquareSwitchesSet()) {
+        finishHoming(std::string("Cannot home ") + kAxisNames[idx] + ": squaring the gantry needs a home switch for " +
+                     kAxisNames[idx] + " and another one for A, on different inputs (Limits & Homing)");
+        return;
+    }
+    // Squaring: both switches must be free before the seek
+    const bool on_switch = homeSwitchActiveLocked(idx) || (square && homeSwitchActiveLocked(3));
+
     if (mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode) {
         mc_.board_->configure(mc_.config_, true);
-        mc_.board_->armHomeSwitchStop(static_cast<Axis>(idx));
+        if (on_switch) mc_.board_->beginJog(static_cast<Axis>(idx), mc_.config_.limit_override);
+        else mc_.board_->armHomeSwitchStop(static_cast<Axis>(idx));
     }
 
+    if (square) mc_.telemetry_.gantry_squared = false;
     mc_.telemetry_.axis_homed[idx] = false;
     homing_switch_event_ = false;
     const double dir = ax.homing_dir_negative ? -1.0 : 1.0;
     std::array<double, 4> end_w = mc_.telemetry_.work_pos_mm;
     double feed = ax.homing_feed_mm_min;
-    if (homeSwitchActiveLocked(idx)) {
+    if (on_switch) {
         // Already on the switch: back off first so the switch edge is found from the correct side
         homing_phase_ = HomingPhase::BackOff;
-        end_w[idx] -= dir * std::min(25.0, ax.home_pulloff_mm * 2.0 + 5.0);
+        end_w[idx] -= dir * backOffTravelMm(ax);
         feed = std::max(60.0, ax.homing_feed_mm_min * 0.5);
     } else {
         homing_phase_ = HomingPhase::Seek;
@@ -707,13 +870,59 @@ void SliceBackend::startNextHomingAxisLocked() {
     mc_.telemetry_.state = ControllerState::Homing;
 }
 
+void SliceBackend::startHomingMoveLocked(double distance_mm, double feed_mm_min, HomingMotors motors) {
+    // A move of the homing cycle. `distance_mm` > 0 goes towards the switches. The board runs it only in a run of its
+    // own: the one before ended at the switch (Cancel) or with End of Motion.
+    const size_t idx = static_cast<size_t>(active_homing_axis_);
+    const double dir = mc_.config_.axes[idx].homing_dir_negative ? -1.0 : 1.0;
+    if (mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode) {
+        if (distance_mm > 0.0) {
+            mc_.board_->armHomeSwitchStop(motors == HomingMotors::SlaveOnly ? Axis::A : active_homing_axis_);
+        } else {
+            mc_.board_->beginJog(motors == HomingMotors::SlaveOnly ? Axis::A : active_homing_axis_, mc_.config_.limit_override);
+        }
+    }
+    std::array<double, 4> end_w = mc_.telemetry_.work_pos_mm;
+    end_w[idx] += dir * distance_mm;
+    slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(mc_.telemetry_.work_pos_mm, end_w, feed_mm_min, mc_.config_, 0);
+    // The planner gives both motors the same steps: take them away from the one that must stand still
+    for (auto& s : slice_queue_) {
+        if (motors == HomingMotors::SlaveOnly) s.slice.delta_steps[idx] = 0;
+        if (motors == HomingMotors::MasterOnly) s.slice.delta_steps[3] = 0;
+    }
+}
+
+void SliceBackend::homedAtSwitchLocked() {
+    const size_t idx = static_cast<size_t>(active_homing_axis_);
+    if (idx == 2) {
+        // New machine Z frame: the tool-setter reference contact must be measured again
+        mc_.tool_ref_contact_valid_ = false;
+        mc_.telemetry_.tool_reference_measured = false;
+    }
+    // The switch position defines machine zero for this axis
+    std::array<double, 4> m = mc_.telemetry_.machine_pos_mm;
+    m[idx] = 0.0;
+    mc_.setMachinePositionLocked(m);
+    homing_phase_ = HomingPhase::PullOff;
+}
+
 void SliceBackend::homingTickLocked() {
     const size_t idx = static_cast<size_t>(active_homing_axis_);
     const auto& ax = mc_.config_.axes[idx];
-    const bool sw = homeSwitchActiveLocked(idx);
+    const bool square = mc_.config_.squaresOnHoming(static_cast<int>(idx));
+    const bool sw_master = homeSwitchActiveLocked(idx);
+    const bool sw_slave  = square && homeSwitchActiveLocked(3);
+    const bool sw = sw_master || sw_slave;
 
     if (!homing_switch_event_) {
-        if ((homing_phase_ == HomingPhase::BackOff && !sw) || (homing_phase_ == HomingPhase::Seek && sw)) {
+        const bool finish_hit = homing_phase_ == HomingPhase::SquareFinish &&
+                                (square_motors_ == HomingMotors::SlaveOnly ? sw_slave : sw_master);
+        if (homing_phase_ == HomingPhase::SquareApproach && sw) {
+            square_master_hit_ = sw_master;
+            square_slave_hit_  = sw_slave;
+        }
+        if (((homing_phase_ == HomingPhase::BackOff || homing_phase_ == HomingPhase::SquareBackOff) && !sw) ||
+            ((homing_phase_ == HomingPhase::Seek || homing_phase_ == HomingPhase::SquareApproach) && sw) || finish_hit) {
             homing_switch_event_ = true;
             stopMotionForEventLocked();
         }
@@ -724,13 +933,16 @@ void SliceBackend::homingTickLocked() {
             if (!settledLocked()) return;
             settle_active_ = false;
             if (feedback_validated_) {
-                std::array<double, 4> m{};
-                for (size_t a = 0; a < 4; ++a) m[a] = static_cast<double>(hw_live_steps_[a]) / mc_.config_.axes[a].steps_per_mm;
+                const std::array<double, 4> m = machineFromStepsLocked(hw_live_steps_);
                 mc_.telemetry_.machine_pos_mm = m;
                 for (size_t a = 0; a < 4; ++a) mc_.telemetry_.work_pos_mm[a] = m[a] - mc_.telemetry_.work_offset_mm[a];
             }
         } else if (!in_flight_seqs_.empty()) {
             return;
+        } else if (Clock::now() < board_busy_until_ + 2 * kTickInterval) {
+            return; // The board ignores a move that is started before it has run the previous one (see finishQueueLocked)
+        } else {
+            mc_.setBoardOutputsAfterMotionLocked(mc_.telemetry_.outputs_bitmask, mc_.config_.limit_override);
         }
     }
 
@@ -740,7 +952,17 @@ void SliceBackend::homingTickLocked() {
         mc_.telemetry_.active_fault_message = msg;
     };
 
-    const double dir = ax.homing_dir_negative ? -1.0 : 1.0;
+    // Slow approach of the squaring cycle: at 1.5 mm/s the board's queue (75 ms) is about 0.1 mm
+    const double square_feed = std::min(90.0, ax.homing_feed_mm_min);
+    auto finishSquare = [&] {
+        const double lone_mm = static_cast<double>(std::abs(square_lone_steps_)) / ax.steps_per_mm;
+        mc_.telemetry_.gantry_square_correction_mm = square_motors_ == HomingMotors::MasterOnly ? -lone_mm : lone_mm;
+        mc_.telemetry_.gantry_squared = true;
+        homedAtSwitchLocked();
+        if (ax.home_pulloff_mm > 1e-3) {
+            startHomingMoveLocked(-ax.home_pulloff_mm, std::max(60.0, ax.homing_feed_mm_min * 0.5), HomingMotors::Both);
+        }
+    };
     switch (homing_phase_) {
         case HomingPhase::BackOff: {
             if (!homing_switch_event_) {
@@ -749,9 +971,7 @@ void SliceBackend::homingTickLocked() {
             }
             homing_switch_event_ = false;
             homing_phase_ = HomingPhase::Seek;
-            std::array<double, 4> end_w = mc_.telemetry_.work_pos_mm;
-            end_w[idx] += dir * ax.homing_max_travel_mm;
-            slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(mc_.telemetry_.work_pos_mm, end_w, ax.homing_feed_mm_min, mc_.config_, 0);
+            startHomingMoveLocked(ax.homing_max_travel_mm, ax.homing_feed_mm_min, HomingMotors::Both);
             break;
         }
         case HomingPhase::Seek: {
@@ -762,23 +982,68 @@ void SliceBackend::homingTickLocked() {
                 return;
             }
             homing_switch_event_ = false;
-            if (idx == 2) {
-                // New machine Z frame: the tool-setter reference contact must be measured again
-                mc_.tool_ref_contact_valid_ = false;
-                mc_.telemetry_.tool_reference_measured = false;
+            if (square) {
+                // The fast seek overshoots the switch by the motion the board still had queued: leave the switches
+                // and approach them slowly, so that both motors stop equally close to theirs
+                homing_phase_ = HomingPhase::SquareBackOff;
+                startHomingMoveLocked(-backOffTravelMm(ax), std::max(60.0, ax.homing_feed_mm_min * 0.5), HomingMotors::Both);
+                break;
             }
-            // The switch position defines machine zero for this axis
-            std::array<double, 4> m = mc_.telemetry_.machine_pos_mm;
-            m[idx] = 0.0;
-            mc_.setMachinePositionLocked(m);
-            homing_phase_ = HomingPhase::PullOff;
+            homedAtSwitchLocked();
             if (ax.home_pulloff_mm > 1e-3) {
-                std::array<double, 4> end_w = mc_.telemetry_.work_pos_mm;
-                end_w[idx] -= dir * ax.home_pulloff_mm;
-                slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(
-                    mc_.telemetry_.work_pos_mm, end_w, std::max(60.0, ax.homing_feed_mm_min * 0.5), mc_.config_, 0);
+                startHomingMoveLocked(-ax.home_pulloff_mm, std::max(60.0, ax.homing_feed_mm_min * 0.5), HomingMotors::Both);
             }
             break;
+        }
+        case HomingPhase::SquareBackOff:
+            if (!homing_switch_event_) {
+                abortHoming(std::string("Homing ") + kAxisNames[idx] + " failed: could not move off the home switches");
+                return;
+            }
+            homing_switch_event_ = false;
+            homing_phase_ = HomingPhase::SquareApproach;
+            startHomingMoveLocked(backOffTravelMm(ax) + 5.0, square_feed, HomingMotors::Both);
+            break;
+        case HomingPhase::SquareApproach:
+            if (!homing_switch_event_) {
+                abortHoming(std::string("Homing ") + kAxisNames[idx] + " failed: home switch not found again in the slow approach");
+                return;
+            }
+            homing_switch_event_ = false;
+            square_lone_steps_ = 0;
+            square_master_hit_ = square_master_hit_ || sw_master;
+            square_slave_hit_  = square_slave_hit_ || sw_slave;
+            if (square_master_hit_ && square_slave_hit_) {
+                finishSquare();
+                break;
+            }
+            square_motors_ = square_master_hit_ ? HomingMotors::SlaveOnly : HomingMotors::MasterOnly;
+            homing_phase_ = HomingPhase::SquareFinish;
+            startHomingMoveLocked(mc_.config_.gantry_square_max_mm, square_feed, square_motors_);
+            break;
+        case HomingPhase::SquareFinish:
+            if (!homing_switch_event_) {
+                // Not found: put this motor back where it was, so the gantry is not left more skewed than before
+                homing_phase_ = HomingPhase::SquareReturn;
+                startHomingMoveLocked(-mc_.config_.gantry_square_max_mm, square_feed, square_motors_);
+                break;
+            }
+            homing_switch_event_ = false;
+            finishSquare();
+            break;
+        case HomingPhase::SquareReturn:
+            homing_phase_ = HomingPhase::SquareLeave;
+            startHomingMoveLocked(-std::max(1.0, ax.home_pulloff_mm), square_feed, HomingMotors::Both);
+            break;
+        case HomingPhase::SquareLeave: {
+            const char* missing = square_motors_ == HomingMotors::SlaveOnly ? "A" : kAxisNames[idx];
+            const char* found   = square_motors_ == HomingMotors::SlaveOnly ? kAxisNames[idx] : "A";
+            char buf[224];
+            std::snprintf(buf, sizeof(buf), "Squaring %s failed: the %s home switch did not trigger within %.1f mm after the "
+                          "%s switch. Check both switches, or raise Max Correction (Limits & Homing)",
+                          kAxisNames[idx], missing, mc_.config_.gantry_square_max_mm, found);
+            abortHoming(buf);
+            return;
         }
         case HomingPhase::PullOff:
             mc_.telemetry_.axis_homed[idx] = true;
@@ -792,18 +1057,31 @@ void SliceBackend::homingTickLocked() {
 
 void SliceBackend::probingTickLocked() {
     const bool hw = mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode;
-    if (mc_.probe_move_is_search_ && !mc_.probe_contact_captured_ && mc_.telemetry_.probe_contact_active) {
+    const bool searching = mc_.probe_move_is_search_ && !mc_.probe_contact_captured_ && !probe_failed_;
+    bool contact = mc_.telemetry_.probe_contact_active;
+    if (hw && searching && !probe_arm_pending_ && hw_latched_steps_ != probe_latched_seen_) {
+        probe_latch_runs_   = probe_latched_seen_ != probe_latched_at_arm_;
+        probe_latched_seen_ = hw_latched_steps_;
+    }
+    if (hw && searching && !contact && probeStoppedByBoardLocked()) {
+        // The board stops a probe move by itself, at once. A light touch can be over before a status report shows the
+        // input: the latched position tells that there was one. Without it nothing is known about the surface
+        contact = probeLatchedHereLocked();
+        if (!contact) {
+            probe_failed_ = true;
+            stopMotionForEventLocked();
+        }
+    }
+    if (searching && contact) {
         mc_.probe_contact_captured_ = true;
         std::array<double, 4> m = mc_.telemetry_.machine_pos_mm;
         if (hw && feedback_validated_) {
             // Prefer the hardware-latched trigger position; fall back to the live step counters
             const bool latched_new = (hw_latched_steps_ != probe_latched_at_arm_);
-            for (size_t a = 0; a < 4; ++a) {
-                const int32_t steps = latched_new ? hw_latched_steps_[a] : hw_live_steps_[a];
-                m[a] = static_cast<double>(steps) / mc_.config_.axes[a].steps_per_mm;
-            }
+            m = machineFromStepsLocked(latched_new ? hw_latched_steps_ : hw_live_steps_);
         }
         mc_.probe_contact_machine_ = m;
+        probe_contact_steps_ = hw_live_steps_;
         stopMotionForEventLocked();
     }
     if (!slice_queue_.empty()) return;
@@ -812,20 +1090,112 @@ void SliceBackend::probingTickLocked() {
             if (!settledLocked()) return;
             settle_active_ = false;
             if (feedback_validated_) {
-                std::array<double, 4> m{};
-                for (size_t a = 0; a < 4; ++a) m[a] = static_cast<double>(hw_live_steps_[a]) / mc_.config_.axes[a].steps_per_mm;
+                const std::array<double, 4> m = machineFromStepsLocked(hw_live_steps_);
                 mc_.telemetry_.machine_pos_mm = m;
                 for (size_t a = 0; a < 4; ++a) mc_.telemetry_.work_pos_mm[a] = m[a] - mc_.telemetry_.work_offset_mm[a];
+            } else if (mc_.probe_move_is_search_) {
+                adoptProbeStepsLocked();
             }
-        } else if (!in_flight_seqs_.empty()) {
+        } else if (!in_flight_seqs_.empty() || Clock::now() < board_busy_until_ + 2 * kTickInterval) {
+            return; // An acknowledged slice is only buffered: the contact can still come
+        } else if (mc_.probe_move_is_search_) {
+            // Not all of it run: the board has stopped, or its last report is older than the end of the move
+            if (probeCountersFollowLocked() && std::abs(probeStepsSentLocked(static_cast<size_t>(probe_axis_)) -
+                (hw_live_steps_[static_cast<size_t>(probe_axis_)] - probe_base_steps_[static_cast<size_t>(probe_axis_)])) >
+                kCounterSlackSteps) return;
+            stopMotionForEventLocked(); // Nothing touched: the probe must not stay armed
             return;
+        } else {
+            mc_.setBoardOutputsAfterMotionLocked(mc_.telemetry_.outputs_bitmask, mc_.config_.limit_override);
         }
     }
     if (mc_.probe_move_is_search_) {
-        mc_.onProbeMoveFinishedLocked(mc_.probe_contact_captured_ || mc_.telemetry_.simulator_mode);
+        mc_.onProbeMoveFinishedLocked(mc_.probe_contact_captured_ || mc_.telemetry_.simulator_mode,
+                                      probe_failed_ ? "the motion board stopped, but the probe input was not seen" : nullptr);
     } else {
         mc_.continueHoleCenterLocked();
     }
+}
+
+// A probe move was stopped before its end: the slices the board had not run yet are gone, so it is not where it was
+// commanded to. The RNR Eco Motion 2.0 never proves its counters (its busy flag is on whenever it is armed), but they
+// count every step it makes: without this each touch-off shifted the machine Z by the motion that was dropped.
+void SliceBackend::adoptProbeStepsLocked() {
+    if (!probeCountersFollowLocked()) return; // Keep the command
+    auto fromBase = [&](const std::array<int32_t, 4>& steps) {
+        std::array<double, 4> m = probe_base_machine_;
+        for (size_t a = 0; a < 4; ++a) m[a] += static_cast<double>(steps[a] - probe_base_steps_[a]) / mc_.config_.axes[a].steps_per_mm;
+        if (const int master = mc_.config_.gantryMasterAxis(); master >= 0) m[3] = m[static_cast<size_t>(master)];
+        return m;
+    };
+    auto closeTo = [&](const std::array<double, 4>& p, const std::array<double, 4>& q) {
+        for (size_t a = 0; a < 4; ++a) {
+            if (std::abs(p[a] - q[a]) > probe_lag_mm_) return false;
+        }
+        return true;
+    };
+    const auto rest = fromBase(hw_live_steps_);
+    mc_.telemetry_.machine_pos_mm = rest;
+    for (size_t a = 0; a < 4; ++a) mc_.telemetry_.work_pos_mm[a] = rest[a] - mc_.telemetry_.work_offset_mm[a];
+    if (!mc_.probe_contact_captured_) return;
+    const auto latched = fromBase(hw_latched_steps_);
+    const bool use_latched = probeLatchedHereLocked() && closeTo(latched, rest);
+    mc_.probe_contact_machine_ = use_latched ? latched : fromBase(probe_contact_steps_);
+}
+
+bool SliceBackend::armPendingProbeLocked() {
+    if (!probe_arm_pending_) return true;
+    if (!in_flight_seqs_.empty() || last_report_time_ <= board_busy_until_ + kTickInterval) return false;
+    probe_arm_pending_    = false;
+    mc_.board_->armProbe(probe_axis_);
+    probe_latched_at_arm_ = probe_latched_seen_ = hw_latched_steps_;
+    probe_latch_runs_     = false;
+    probe_base_steps_     = hw_live_steps_;
+    probe_base_machine_   = mc_.telemetry_.machine_pos_mm;
+    probe_base_valid_     = true;
+    probe_due_steps_      = 0;
+    probe_due_at_         = Clock::now();
+    return true;
+}
+
+int32_t SliceBackend::probeStepsSentLocked(size_t a) const {
+    return static_cast<int32_t>(std::llround((mc_.telemetry_.machine_pos_mm[a] - probe_base_machine_[a]) * mc_.config_.axes[a].steps_per_mm));
+}
+
+bool SliceBackend::probeCountersFollowLocked() {
+    if (!probe_base_valid_) return false;
+    for (size_t a = 0; a < 4; ++a) {
+        if (a == 3 && mc_.config_.gantryMasterAxis() >= 0) continue;
+        const int32_t sent = probeStepsSentLocked(a), ran = hw_live_steps_[a] - probe_base_steps_[a];
+        if (ran < std::min(sent, 0) - kCounterSlackSteps || ran > std::max(sent, 0) + kCounterSlackSteps) {
+            probe_base_valid_ = false; // Not for the rest of this move either
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SliceBackend::probeLatchedHereLocked() const {
+    if (probe_latch_runs_) return false;
+    if (hw_latched_steps_ != probe_latched_at_arm_) return hw_live_steps_ != probe_base_steps_;
+    // The second touch of a surface can trip at exactly the same step as the first one: the latched position is the old
+    // one then, and the board stands right behind it
+    const size_t a = static_cast<size_t>(probe_axis_);
+    const double per_mm = mc_.config_.axes[a].steps_per_mm;
+    return std::abs(hw_live_steps_[a] - hw_latched_steps_[a]) <= probe_stop_mm_ * per_mm &&
+           std::abs(probe_base_steps_[a] - hw_latched_steps_[a]) > 2.0 * probe_stop_mm_ * per_mm;
+}
+
+bool SliceBackend::probeStoppedByBoardLocked() {
+    if (settle_active_ || !probeCountersFollowLocked()) return false;
+    const size_t a = static_cast<size_t>(probe_axis_);
+    const int32_t ran = hw_live_steps_[a] - probe_base_steps_[a];
+    if (std::abs(ran) + kCounterSlackSteps >= std::abs(probe_due_steps_)) {
+        probe_due_steps_ = probeStepsSentLocked(a); // It has run what was due: now what has been sent since is due
+        probe_due_at_    = Clock::now();
+        return false;
+    }
+    return last_report_time_ > probe_due_at_ + (std::abs(ran) <= kCounterSlackSteps ? kProbeStartTimeout : kProbeStallTimeout);
 }
 
 std::deque<planner::PlannedSlice> SliceBackend::planManualMovesLocked(const std::vector<ToolpathSegment>& moves) const {
@@ -851,7 +1221,15 @@ void SliceBackend::syncBoardPositionLocked() {
     for (size_t i = 0; i < 4; ++i) {
         steps[i] = static_cast<int32_t>(std::llround(mc_.telemetry_.machine_pos_mm[i] * mc_.config_.axes[i].steps_per_mm));
     }
+    if (const int master = mc_.config_.gantryMasterAxis(); master >= 0) steps[3] = steps[static_cast<size_t>(master)];
     mc_.board_->setAxisPositions(steps);
+}
+
+std::array<double, 4> SliceBackend::machineFromStepsLocked(const std::array<int32_t, 4>& steps) const {
+    std::array<double, 4> m{};
+    for (size_t a = 0; a < 4; ++a) m[a] = static_cast<double>(steps[a]) / mc_.config_.axes[a].steps_per_mm;
+    if (const int master = mc_.config_.gantryMasterAxis(); master >= 0) m[3] = m[static_cast<size_t>(master)];
+    return m;
 }
 
 void SliceBackend::positionRedefinedLocked() {
@@ -959,6 +1337,7 @@ bool SliceBackend::readInputs() {
 }
 
 void SliceBackend::tick(bool gcode_running) {
+    laserAirPostflowTickLocked();
     runMotionTickLocked(gcode_running);
 }
 
@@ -1046,7 +1425,7 @@ void SliceBackend::updateContinuousJog() {
 
     if (const int master = cfg.gantryMasterAxis(); master >= 0) {
         ms.delta_steps[3] = ms.delta_steps[master];
-        t.axis_vel_mm_min[3] = t.axis_vel_mm_min[master];
+        mc_.syncSlavedAxisLocked();
     }
 
     if (any_axis_moving) {
@@ -1103,13 +1482,17 @@ bool SliceBackend::startManualMoves(const std::vector<ToolpathSegment>& moves, C
     if (moves.empty()) return true;
     switch (plan) {
         case ManualMovePlan::Sequence: {
-            // One move of a sequence: no Start Continuous Jog (the sequence's moves run like before the seam)
+            // One move of a sequence (retract after a probe contact, way to the next probe point)
             const auto& s = moves.front();
             if (s.type == SegmentType::RapidMove) {
                 slice_queue_ = planManualMovesLocked({s});
             } else {
                 slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(s.start_xyza_mm, s.end_xyza_mm, s.feed_mm_min,
                                                                          mc_.config_, 0);
+            }
+            // Without a new run the board drops the move: it stood still after a contact while the position counted on
+            if (!slice_queue_.empty() && mc_.board_->isOpen() && !t.simulator_mode) {
+                mc_.board_->beginJog(Axis::X, mc_.config_.limit_override);
             }
             t.state = state;
             return true;
@@ -1148,8 +1531,9 @@ void SliceBackend::startFraming(const std::vector<std::array<double, 4>>& corner
         slice_queue_.insert(slice_queue_.end(), edge_slices.begin(), edge_slices.end());
     }
 
-    if (beam_duty > 0 && mc_.board_->isOpen() && !t.simulator_mode) {
-        mc_.board_->setSpindlePwm(beam_duty, mc_.config_.limit_override);
+    if (mc_.board_->isOpen() && !t.simulator_mode) {
+        if (beam_duty > 0) mc_.board_->setSpindlePwm(beam_duty, mc_.config_.limit_override);
+        if (!slice_queue_.empty()) mc_.board_->beginJog(Axis::X, mc_.config_.limit_override);
     }
     t.spindle_pwm_duty = beam_duty;
     // Framing runs as a manual move: job-only logic (dynamic laser power, THC) must not touch it
@@ -1170,7 +1554,7 @@ void SliceBackend::jogContinuous(size_t idx, bool positive_dir, double speed_rat
         }
     }
 
-    const double max_vel = planner::TrajectoryPlanner::axisVelocityLimit(cfg, idx);
+    const double max_vel = planner::TrajectoryPlanner::motionVelocityLimit(cfg, idx);
     const double target_vel = std::clamp(speed_ratio, 0.05, 1.0) * max_vel * (positive_dir ? 1.0 : -1.0);
 
     if (!mc_.cont_jog_held_[idx] && std::abs(cont_jog_current_vel_mm_s_[idx]) < 1e-9) {
@@ -1201,7 +1585,7 @@ void SliceBackend::jogStep(size_t idx, double delta_mm, double feed_mm_min) {
     }
     if (std::abs(end_work[idx] - start_work[idx]) < 1e-6) return;
 
-    const double feed = std::clamp(feed_mm_min, 1.0, planner::TrajectoryPlanner::axisVelocityLimit(cfg, idx) * 60.0);
+    const double feed = std::clamp(feed_mm_min, 1.0, planner::TrajectoryPlanner::motionVelocityLimit(cfg, idx) * 60.0);
     slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(start_work, end_work, feed, cfg, t.outputs_bitmask);
     if (!slice_queue_.empty()) {
         if (mc_.board_->isOpen() && !t.simulator_mode) {
@@ -1247,21 +1631,27 @@ void SliceBackend::startHoming(int axis) {
 
 bool SliceBackend::startProbeMove(size_t axis, const std::array<double, 4>& start_work,
                                   const std::array<double, 4>& end_work, double feed_mm_min) {
-    if (mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode) {
-        mc_.board_->armProbe(static_cast<Axis>(axis));
-    }
-    probe_latched_at_arm_ = hw_latched_steps_;
+    probe_arm_pending_    = mc_.board_->isOpen() && !mc_.telemetry_.simulator_mode;
+    probe_axis_           = static_cast<Axis>(axis);
+    probe_failed_         = false;
+    probe_base_valid_     = false; // Until it is armed
+    probe_base_steps_     = hw_live_steps_;
+    probe_base_machine_   = mc_.telemetry_.machine_pos_mm;
+    probe_latched_at_arm_ = probe_latched_seen_ = hw_latched_steps_;
+    probe_latch_runs_     = false;
+    probe_stop_mm_        = 0.05 + std::max(5.0, feed_mm_min) / 60.0 * 2.0 * kDtSec;
+    probe_lag_mm_         = 0.5 + std::max(5.0, feed_mm_min) / 60.0 * 0.3;
     slice_queue_ = planner::TrajectoryPlanner::sliceLinearMove(start_work, end_work, std::max(5.0, feed_mm_min),
                                                                mc_.config_, 0);
     return true;
 }
 
-bool SliceBackend::startJob(size_t start_seg, bool resume_in_place) {
+bool SliceBackend::startJob(size_t start_seg, JobStartMode mode) {
     hold_decel_active_ = false;
     hold_needs_replan_ = false;
     resume_after_hold_ = false;
     stop_after_hold_   = false;
-    rebuildPlannedSlicesLocked(start_seg, resume_in_place);
+    rebuildPlannedSlicesLocked(start_seg, mode);
     mc_.telemetry_.state = slice_queue_.empty() ? ControllerState::Idle : ControllerState::RunningGCode;
     return true;
 }
@@ -1335,6 +1725,8 @@ void SliceBackend::stopMotion(bool is_estop) {
     settle_active_             = false;
     last_sent_target_valid_    = false;
     last_sent_speed_mm_s_      = 0.0;
+    probe_arm_pending_         = false;
+    air_preflow_active_        = false;
     if (hw) {
         mc_.board_->cancelMotion();
     }

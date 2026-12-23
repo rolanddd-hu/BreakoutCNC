@@ -1,0 +1,27 @@
+# Tool change in a program (M6)
+keywords: m6 tool change dialog prompt insert tool ready resume manual t1 cancel script banner probe already probed measure
+
+At an M6 the spindle stops, Z goes up and the program waits for you. Depending on the settings you see one of these two.
+
+image: program_toolchange.png
+@ 220,74,392,52 | left top 4 | The tool | Number, and the length from the tool table.
+@ 350,150,101,33 | left | Tool ready | The program goes on.
+@ 462,150,101,33 | right | Cancel | **E-stop.** The program ends.
+@ 688,221,202,29 | right | Resume | The other form: a bar above the program. This button goes on.
+
+## With the M6 script (normal)
+
+The upper picture. The script `scripts/mill/m6.lua` leads you through the change. What it asks depends on **Tool Length Mode** under Settings, Tool Table:
+
+= Tool table | Insert the tool and press **Tool Ready**. A tool without a length must be measured first: jog it over the tool setter and press **Measure**.
+= Touch off Z after every change | Insert the tool, attach the clip and put the plate underneath. **OK** probes Z. **T1 already probed** skips the probing.
+
+## Without the script
+
+The lower picture. The machine only goes up and waits. Change the tool, touch off Z if needed, then press the button in the bar or **RESUME CYCLE (M6)** at the bottom left.
+
+You choose between the two with **M6 script** in the panel *Scripts & Macros*.
+
+warning: Wait until the spindle has really stopped before you reach for the tool. Take the probe clip and the plate away before you go on.
+
+see: tools/change, tools/table, program/scripts

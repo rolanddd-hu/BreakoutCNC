@@ -1,0 +1,31 @@
+# Surface: set up
+keywords: surface probing height map auto level autolevel grid area x min x max points resolution select area viewport fit g-code bounds pcb engraving warped
+
+Measures how uneven the workpiece is and lets the program follow it. For engraving, circuit boards and thin sheets.
+
+image: probe_surface.png
+@ 98,42,130,23 | right top 4 | Touch probe | Must change when you touch the plate.
+@ 296,52,122,28 | right | Simulate touch | Only for testing without a machine.
+@ 8,108,84,32 | left | Tabs | One for each kind of probing.
+@ 13,154,142,23 | left | State | Ready, running, or map in use.
+@ 18,285,259,140 | right | Grid area | The rectangle to measure, in work coordinates.
+@ 18,474,195,28 | left | Draw the area | Drag a rectangle in the 2D view.
+@ 221,474,195,28 | right | Fit to the program | Takes the size of the loaded program.
+@ 18,571,386,29 | left | Points | How many in X and in Y.
+@ 13,613,308,23 | right | Distance | Number of points and the space between them.
+
+## How to do it
+
++ Set the work zero in X, Y and Z. Z 0 must be at the surface.
++ Fix the probe wire: one side to the tool, the other to the metal surface.
++ Press **Fit to G-Code Bounds**.
++ Choose the points. 10 to 20 mm between them is good for circuit boards.
++ Press **START SURFACE PROBING** further down.
+
+## Good to know
+
+- More points take longer and show more detail. Twice as many in X and in Y take four times as long.
+- Right-click the sliders to allow more points.
+- With **Surface Max Depth Below Z 0.0** and **Surface Grid Clearance Z** under *Probe Settings* you limit how deep the probe searches and how high it travels.
+
+see: probe/surface_run, probe/surface_result, probe/settings

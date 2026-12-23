@@ -68,6 +68,21 @@ function M.touch(axis, travel_dir, max_dist)
     return hit_pos
 end
 
+-- Drives one axis to a work position at the probing feed, on a way that should be free. The motion is stopped when the
+-- probe touches something. Returns true when the position was reached.
+function M.guarded_move(axis, target)
+    cnc.gcode(string.format("G90 G1 %s%.3f F%.1f", axis, target, M.get_config().fast_feed))
+    repeat
+        cnc.sleep_ms(20)
+        if cnc.is_probe_tripped() then
+            cnc.log(string.format("Probe touched something on the way in %s. Stopped: jog the probe free.", axis), true)
+            cnc.stop()
+            return false
+        end
+    until not cnc.is_moving()
+    return true
+end
+
 -- ----------------------------------------------------------------------------
 -- PROBE Z ROUTINE (Tool Setter / Touch Plate or Direct Workpiece Surface)
 -- ----------------------------------------------------------------------------
@@ -110,12 +125,12 @@ end
 -- Probes single outside edge along axis ("X" or "Y").
 -- travel_dir: +1 (probing toward +) or -1 (probing toward -)
 -- Operator positions probe outside the edge, at or slightly above probe depth.
-function M.probe_outside_edge(axis, travel_dir, set_zero)
+function M.probe_outside_edge(axis, travel_dir, set_zero, max_dist)
     axis = string.upper(axis)
     local cfg = M.get_config()
     cnc.log(string.format("Probing Outside Edge %s (%s)...", axis, (travel_dir > 0) and "+" or "-"))
 
-    local hit_pos = M.touch(axis, travel_dir)
+    local hit_pos = M.touch(axis, travel_dir, max_dist)
     if not hit_pos then return false end
 
     -- Edge position accounts for tip radius (contact occurs at tip boundary)
@@ -135,9 +150,10 @@ function M.probe_outside_edge(axis, travel_dir, set_zero)
     return true, edge_coord
 end
 
--- Probes outside corner (e.g. Top-Left, Bottom-Right)
+-- Probes outside corner (e.g. Top-Left, Bottom-Right): touches the X edge, drives around the corner, touches the Y edge.
 -- dir_x: +1 (probe right) or -1 (probe left)
 -- dir_y: +1 (probe up/North) or -1 (probe down/South)
+-- Operator positions probe beside the X edge, below the upper side, at most XY Clearance from the corner. Z does not move.
 function M.probe_outside_corner(dir_x, dir_y)
     local cfg = M.get_config()
     cnc.log("Probing Outside Corner...")
@@ -146,12 +162,14 @@ function M.probe_outside_corner(dir_x, dir_y)
     local ok_x, x_val = M.probe_outside_edge("X", dir_x, true)
     if not ok_x then return false end
 
-    -- Retract X slightly to avoid dragging tip along corner
-    cnc.gcode(string.format("G91 G0 X%.3f", (dir_x > 0) and -cfg.retract or cfg.retract))
-    cnc.wait_idle()
+    -- Around the corner. The tip is beside the X edge, up to `clear` from the corner along Y: past the corner it has at
+    -- least `clear` of air. Then in front of the Y edge, `clear` in from the corner (the X edge is X0 now)
+    local clear = cfg.xy_clearance
+    if not M.guarded_move("Y", cnc.get_work_pos().y - dir_y * (2.0 * clear + cfg.tip_radius)) then return false end
+    if not M.guarded_move("X", dir_x * clear) then return false end
 
-    -- Probe Y edge second
-    local ok_y, y_val = M.probe_outside_edge("Y", dir_y, true)
+    -- Probe Y edge second: it is at most 2 * clear away
+    local ok_y, y_val = M.probe_outside_edge("Y", dir_y, true, math.max(cfg.max_travel, 2.0 * clear + cfg.tip_dia))
     if not ok_y then return false end
 
     cnc.log("Outside Corner zeroed successfully! (X=0, Y=0)")
@@ -298,7 +316,7 @@ function M.probe_outside_web_center(axis)
     cnc.log(string.format("Starting Automated Outside %s Web Probing (Approx width: %.2f mm)...", axis, approx_w))
 
     -- Step 1: Record safe Z clearance above the boss/web
-    local cur_z = cnc.get_work_pos("Z")
+    local cur_z = cnc.get_work_pos().z
 
     -- Step 2: Traverse to negative side
     cnc.gcode(string.format("G91 G0 %s-%.3f", axis, clearance_dist))

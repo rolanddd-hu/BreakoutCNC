@@ -107,13 +107,10 @@ StreamingPlanner::StreamingPlanner(const core::MachineConfig& cfg,
     emitted_pos_ = pos_;
     for (size_t a = 0; a < 4; ++a) {
         accum_steps_[a] = static_cast<int32_t>(std::llround(pos_[a] * cfg_.axes[a].steps_per_mm));
-        axis_vmax_[a]   = TrajectoryPlanner::axisVelocityLimit(cfg_, a);
-    }
-    if (const int master = cfg_.gantryMasterAxis(); master >= 0) {
-        // The slaved A motor follows its master step-for-step, so the master must respect both motors' limits
-        axis_vmax_[master] = std::min(axis_vmax_[master], axis_vmax_[3]);
+        axis_vmax_[a]   = TrajectoryPlanner::motionVelocityLimit(cfg_, a);
     }
     t_next_ = opts_.slice_dt_sec;
+    pierce_ready_ = opts_.pierce_ready;
 }
 
 void StreamingPlanner::setSource(std::vector<core::ToolpathSegment> prefix,
@@ -196,6 +193,9 @@ bool StreamingPlanner::buildMotionItem(const core::ToolpathSegment& s, const std
     m.seg   = &s;
     m.start = from;
     m.end   = targetFor(s);
+    // A slaved A motor makes its master's steps and none of its own: an A distance (its position follows the master,
+    // programs leave it at 0) must not lengthen or slow down the move
+    if (cfg_.gantryMasterAxis() >= 0) m.end[3] = from[3];
     double L2 = 0.0;
     std::array<double, 4> d{};
     for (size_t a = 0; a < 4; ++a) {
@@ -268,6 +268,18 @@ void StreamingPlanner::emitSliceAt(const MotionItem& m, double s_mm, std::deque<
     }
     out.push_back(makeSliceFromTarget(p, *m.seg, m.out_mask, static_cast<float>(frac)));
     ++count;
+}
+
+bool StreamingPlanner::touchOffDue(const core::ToolpathSegment& s) noexcept {
+    if (!opts_.touch_off_before_pierce) return false;
+    // An output change ends every planning window, so each change of the torch is seen here
+    const bool on = (outputsFor(s) & core::OutputBit::OUT1_TorchOrSpindle) != 0 &&
+                    s.type != core::SegmentType::ToolChange && s.type != core::SegmentType::ProgramStop;
+    if (torch_was_on_ && !on) pierce_ready_ = false;
+    torch_was_on_ = on;
+    if (!on || pierce_ready_) return false;
+    pierce_ready_ = true;
+    return true;
 }
 
 void StreamingPlanner::flushToCommittedPosition(std::deque<PlannedSlice>& out, size_t& count) {
@@ -475,6 +487,20 @@ size_t StreamingPlanner::plan(std::deque<PlannedSlice>& out, size_t max_slices) 
 
     while (count < max_slices && next_ < total) {
         const auto& seg = segAt(next_);
+        if (touchOffDue(seg)) {
+            flushToCommittedPosition(out, count);
+            PlannedSlice ps{};
+            ps.slice.outputs_mask = static_cast<uint8_t>(outputsFor(seg) & ~core::OutputBit::OUT1_TorchOrSpindle);
+            ps.segment_index      = seg.segment_index;
+            ps.gcode_line         = seg.gcode_line;
+            ps.target_pos_mm      = pos_;
+            ps.tool_number        = seg.tool_number;
+            ps.workspace_index    = seg.workspace_index;
+            ps.from_program       = isProgramSegment(&seg);
+            ps.is_touch_off       = true;
+            out.push_back(std::move(ps));
+            ++count;
+        }
         if (!isMotion(seg)) {
             flushToCommittedPosition(out, count);
             emitNonMotion(seg, out, count);
@@ -654,6 +680,12 @@ double TrajectoryPlanner::axisVelocityLimit(const core::MachineConfig& cfg, size
     return v;
 }
 
+double TrajectoryPlanner::motionVelocityLimit(const core::MachineConfig& cfg, size_t axis) {
+    const double v = axisVelocityLimit(cfg, axis);
+    // The slaved A motor follows its master step-for-step, so the master must respect both motors' limits
+    return (cfg.gantryMasterAxis() == static_cast<int>(axis)) ? std::min(v, axisVelocityLimit(cfg, 3)) : v;
+}
+
 std::array<double, 4> TrajectoryPlanner::transformTarget(const core::ToolpathSegment& seg, const FrameContext& frame) {
     std::array<double, 4> t = seg.end_xyza_mm;
     if (!frame.enabled) {
@@ -759,7 +791,7 @@ void TrajectoryPlanner::planFeedHoldDeceleration(
     std::vector<size_t> path_idx;
     for (size_t i = 0; i < queue.size(); ++i) {
         const auto& q = queue[i];
-        if (q.is_dwell || q.is_tool_change || q.is_program_stop) break;
+        if (q.is_dwell || q.is_tool_change || q.is_program_stop || q.is_touch_off) break;
         path_idx.push_back(i);
     }
 

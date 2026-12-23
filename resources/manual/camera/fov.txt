@@ -1,0 +1,26 @@
+# Calibration 2: picture size
+keywords: camera calibration step 2 field of view fov scale method a move click method b tape measure ruler finish overlay
+
+This step tells the application how many millimetres the picture shows, so that the program is drawn in the right size.
+
+image: camera_fov.png
+@ 222,47,196,28 | right top 4 | Step 2 | Blue: this step.
+@ 18,123,196,28 | left | Method A | The machine moves a known distance.
+@ 222,123,196,28 | right | Method B | You read a ruler in the picture.
+@ 18,209,74,29 | left | Distance | The dent must stay in the picture.
+@ 18,244,399,32 | right | Move and click | **X moves.** Then click the dent in the view.
+@ 222,301,196,30 | right | Finish | Saves it and shows the program on the picture.
+@ 18,301,196,30 | left | Back | To the offset.
+
+## Method A
+
++ The crosshair is on the dent from step 1.
++ Press **JOG +X & CLICK DENT IN VIEWPORT**. The axis moves by the distance above.
++ Click the dent in the toolpath view, at its new place.
+
+## Method B
+
++ Put a ruler under the camera, along X.
++ Read how many millimetres you see from the left to the right edge of the picture, and enter the number.
+
+see: camera/offset, camera/overlay

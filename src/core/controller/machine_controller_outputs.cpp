@@ -65,6 +65,7 @@ void MachineController::setAuxOutput(uint8_t out_index_1_to_4, bool enabled) {
         }
     }
     const uint8_t bit = static_cast<uint8_t>(1U << (out_index_1_to_4 - 1));
+    if (bit == core::OutputBit::OUT3_FloodCoolant) air_off_at_ = {}; // By hand from here on
     if (enabled) {
         telemetry_.outputs_bitmask |= bit;
     } else {
@@ -200,6 +201,7 @@ void MachineController::setAirAssist(bool enabled) {
     if (enabled && (telemetry_.state == ControllerState::EStop || telemetry_.state == ControllerState::Disconnected)) {
         return;
     }
+    air_off_at_ = {}; // By hand from here on
     if (enabled) {
         telemetry_.outputs_bitmask |= core::OutputBit::OUT3_FloodCoolant;
     } else {
@@ -209,6 +211,13 @@ void MachineController::setAirAssist(bool enabled) {
     if (outputsLiveLocked()) {
         setBoardOutputsLocked(telemetry_.outputs_bitmask, config_.limit_override);
     }
+}
+
+void MachineController::zeroWorkAtRedDot() {
+    const auto cfg = getConfigShared();
+    // The offset is where the beam is, seen from the red dot. The work position is that of the beam
+    setWorkPosition(Axis::X, cfg->laser.red_dot_offset_x_mm);
+    setWorkPosition(Axis::Y, cfg->laser.red_dot_offset_y_mm);
 }
 
 void MachineController::setRedPointer(bool enabled) {

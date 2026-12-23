@@ -1,0 +1,24 @@
+# Probe Z with the tool setter
+keywords: probe z tool setter touch plate height zero run
+
+Finds the Z zero with a plate or a tool setter. It does the same as **PROBE WITH Z PLATE** in the dialog of the button **PROBE Z**.
+
+image: probe_probe_z.png
+@ 98,6,130,23 | right top 4 | Touch probe | Blue: open, ready.
+@ 13,30,135,23 | left | Input | The input used, and its polarity.
+@ 352,72,90,32 | right | Probe Z | The tab for the height.
+@ 154,304,142,38 | left | Tool setter | The plate or the tool setter under the tool.
+@ 214,244,22,22 | right dot | Tool tip | Moves down until it touches.
+@ 28,407,394,32 | left | Start | **Z moves down** until the tool touches.
+
+## How to do it
+
++ Put the plate on the workpiece and attach the clip to the tool.
++ Touch the plate with the clip once: the state must change to **CONTACT**.
++ Jog the tool over the plate, up to 30 mm above it.
++ Press **RUN Z TOOL SETTER PROBE**.
++ Take the clip and the plate away.
+
+Afterwards Z 0 is the surface **under** the plate, because the thickness of the plate is taken into account.
+
+see: dro/probe_z, probe/settings, tools/table

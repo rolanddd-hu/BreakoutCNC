@@ -1,0 +1,30 @@
+# Huanyang VFD: safety
+keywords: vfd safety estop e-stop stall communication loss speed monitoring tolerance readings limit current frequency dc bus voltage temperature overload
+
+With the VFD on a cable the application can watch the spindle and stop the machine when something is wrong.
+
+image: vfd_safety.png
+@ 18,20,185,29 | left | Speed monitoring | Opens the three values below it.
+@ 18,112,262,29 | right | Speed tolerance | Allowed difference to the commanded speed.
+@ 18,147,326,29 | left | Outside tolerance | So many bad readings in a row: E-stop.
+@ 18,182,324,29 | right | Without progress | The same while the speed changes.
+@ 18,259,242,29 | left | Current | E-stop above this value. Catches an overload.
+@ 18,294,301,64 | right | Frequency and speed | Protects the spindle from turning too fast.
+@ 18,364,286,64 | left | Voltages | For the mains and for the brake.
+@ 18,434,273,29 | right | Temperature | Of the VFD.
+
+## The two boxes above them
+
+= E-Stop on Spindle Stall | The spindle should turn but the VFD reports 0 RPM, for example because the tool is stuck.
+= E-Stop on RS485 Communication Loss | The VFD does not answer for more than 3 seconds while the spindle runs.
+
+Leave both ticked.
+
+## Limits
+
+- **0 means off.** In the picture all six limits are off.
+- Look at the live values during a normal cut, then set the limit a little higher.
+
+note: The VFD calculates its speed with PD144. If PD144 is wrong, the speed monitoring stops the machine without a reason. Check it first.
+
+see: vfd/setup, vfd/live, dro/alarm

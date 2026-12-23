@@ -1,0 +1,28 @@
+# Square the gantry when homing
+keywords: gantry squaring square dual motor two motors y a home pin max correction skew right angle racking
+
+A machine with two motors on one axis can stand slightly crooked. With one home switch on each side, homing makes it straight every time.
+
+image: limits_gantry.png
+@ 13,11,191,23 | left top 4 | The two motors | Here Y and A move the gantry together.
+@ 18,43,225,29 | right top 4 | On / off | Off: one switch for both motors.
+@ 18,141,263,29 | left | First switch | On the side of the Y motor.
+@ 18,176,264,29 | right bottom 4 | Second switch | On the side of the A motor. **0**: missing.
+@ 18,211,74,29 | left | Longest correction | One motor moves alone at most this far.
+@ 13,243,357,40 | right | Warning | Orange: here the second switch is missing.
+
+The card only appears when A follows another axis (Settings, *Motors*, **Dual-Motor Gantry**).
+
+## What happens at homing
+
++ Both motors move to the switches together.
++ They go back a little and approach slowly.
++ The motor that reaches its switch first stops. The other one goes on alone until it reaches its own switch.
+
+## Adjust it
+
+The gantry is as square as the two switches are placed. Cut or draw a large rectangle and measure the two diagonals. When they differ, move one switch a little and home again.
+
+warning: When one switch or its cable is broken, one motor moves alone up to **Max Correction**. Choose it small, only a little more than the gantry can be crooked, 2 to 5 mm.
+
+see: motors/gantry, limits/endstops, limits/axis

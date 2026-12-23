@@ -974,10 +974,28 @@ void ToolpathViewport::render(
         dl->AddCircle(torch_px, 8.0f, IM_COL32(255, 255, 255, 230), 20, 1.8f);
         dl->AddCircleFilled(torch_px, 2.5f, IM_COL32(120, 192, 255, 255), 12);
     }
-    dl->AddLine(ImVec2(torch_px.x - 14.0f, torch_px.y), ImVec2(torch_px.x + 14.0f, torch_px.y),
-                IM_COL32(255, 255, 255, 190), 1.2f);
-    dl->AddLine(ImVec2(torch_px.x, torch_px.y - 14.0f), ImVec2(torch_px.x, torch_px.y + 14.0f),
-                IM_COL32(255, 255, 255, 190), 1.2f);
+    if (isometric_3d_) {
+        dl->AddLine(ImVec2(torch_px.x - 14.0f, torch_px.y), ImVec2(torch_px.x + 14.0f, torch_px.y),
+                    IM_COL32(255, 255, 255, 190), 1.2f);
+        dl->AddLine(ImVec2(torch_px.x, torch_px.y - 14.0f), ImVec2(torch_px.x, torch_px.y + 14.0f),
+                    IM_COL32(255, 255, 255, 190), 1.2f);
+    } else {
+        // 2D view: a dashed cross from edge to edge, to line the tool up with the toolpath and the grid. Exactly 1 px
+        // wide: whole pixel positions keep the dashes from being smeared over two.
+        const ImU32 col_cross = IM_COL32(255, 255, 255, 220);
+        const float cross_x = std::floor(torch_px.x);
+        const float cross_y = std::floor(torch_px.y);
+        constexpr float kDash = 6.0f, kPitch = 10.0f; // A dash is centered on the tool
+        auto firstDash = [](float edge, float tool) { return tool + std::ceil((edge - kDash - tool) / kPitch) * kPitch; };
+        if (cross_y >= canvas_p0.y && cross_y < canvas_p1.y) {
+            for (float x = firstDash(canvas_p0.x, cross_x - kDash * 0.5f); x < canvas_p1.x; x += kPitch)
+                dl->AddRectFilled(ImVec2(x, cross_y), ImVec2(x + kDash, cross_y + 1.0f), col_cross);
+        }
+        if (cross_x >= canvas_p0.x && cross_x < canvas_p1.x) {
+            for (float y = firstDash(canvas_p0.y, cross_y - kDash * 0.5f); y < canvas_p1.y; y += kPitch)
+                dl->AddRectFilled(ImVec2(cross_x, y), ImVec2(cross_x + 1.0f, y + kDash), col_cross);
+        }
+    }
 
     // 4.5 Draw Camera Center Crosshair when 2D Camera Overlay Mode is active
     if (in_cam_overlay) {

@@ -6,6 +6,8 @@
 // Which panels show follows the board's capabilities, never its name.
 namespace rnr::ui {
 
+class SettingsSearch;
+
 // Capabilities of the selected board, cached until telemetry.capabilities_revision changes (cheap every frame)
 const board::BoardCapabilities& boardCaps(const core::IMotionController& controller,
                                           const core::TelemetrySnapshot& telemetry);
@@ -18,7 +20,12 @@ void renderBoardSelector(core::IMotionController& controller, const core::Teleme
 void renderBoardConsole(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry);
 
 // The firmware's own settings ($$, grblHAL enumeration, FluidNC configuration)
-void renderFirmwareSettings(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry);
+// With a settings search that finds some of them, only those are listed.
+void renderFirmwareSettings(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry,
+                            const SettingsSearch* search = nullptr);
+
+// True when the search finds one of the settings read from the board (number, name, description or group)
+bool firmwareSettingsMatch(const core::IMotionController& controller, const SettingsSearch& search);
 
 // Short note shown in place of a settings section the selected board does not use
 void renderNotUsedByBoardNote(const char* what, const board::BoardCapabilities& caps);

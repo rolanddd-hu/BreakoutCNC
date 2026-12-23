@@ -622,9 +622,9 @@ void HuanyangVfdController::workerLoop() {
 
             uint8_t rx[16];
             size_t rx_len = 0;
-            // Expected response: [Slave] [0x04] [0x02] [Val_Hi] [Val_Lo] [CRC_Lo] [CRC_Hi]
-            if (sendPacketAndReceive(tx, 6, rx, rx_len, 7) && rx_len >= 5) {
-                const uint16_t raw = (static_cast<uint16_t>(rx[3]) << 8) | rx[4];
+            // Expected response: [Slave] [0x04] [0x03] [Code] [Val_Hi] [Val_Lo] [CRC_Lo] [CRC_Hi] (echoes the code)
+            if (sendPacketAndReceive(tx, 6, rx, rx_len, 8) && rx[3] == param_code) {
+                const uint16_t raw = (static_cast<uint16_t>(rx[4]) << 8) | rx[5];
                 const float value = scaleStatusValue(param_code, raw);
                 std::lock_guard<std::mutex> lock(mutex_);
                 switch (param_code) {

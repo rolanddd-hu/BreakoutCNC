@@ -1,0 +1,36 @@
+# Huanyang VFD: connection
+keywords: vfd huanyang inverter frequency rs485 rs-485 usb adapter com port baud pd163 pd164 pd005 pd144 pd001 pd002 slave id max freq rpm read parameters modbus
+
+Controls a Huanyang VFD over a USB RS-485 adapter instead of the 0-10 V output. The application then sees the real speed, the current and the alarms.
+
+image: vfd_setup.png
+@ 8,42,253,29 | left | On / off | Off: the 0-10 V output is used.
+@ 260,45,130,23 | right top 4 | State | Orange: no answer yet. Here no VFD is connected.
+@ 18,124,317,29 | left | Port | The COM port of the adapter.
+@ 343,124,75,29 | right | Refresh | Looks for ports again.
+@ 18,159,400,29 | left | Baud rate | Must be the same as PD164 in the VFD.
+@ 18,249,74,29 | right top 4 | Address | PD163 in the VFD, normally 1.
+@ 18,284,74,29 | left | Highest frequency | PD005, often 400 Hz.
+@ 18,319,74,64 | right | Speed range | Limits of the speed slider.
+@ 18,395,189,28 | left | Read from the VFD | Gets these values from the VFD. Gray without a connection.
+
+## Set up the VFD
+
+Set these values on the panel of the VFD first:
+
+= PD001 = 2 | Start and stop over the cable
+= PD002 = 2 | Speed over the cable
+= PD163 = 1 | Address
+= PD164 = 1 | 9600 baud. The list in the application shows the matching number for each speed.
+= PD165 = 3 | Data format 8N1, RTU
+
+Then tick the box, choose the port and press **Read Parameters from VFD**. **Use These Values** takes over the frequency and the speed. A message warns you when PD001 or PD002 is not 2.
+
+## Good to know
+
+- Choose the minimum speed your spindle allows. Air-cooled spindles get too hot at low speed.
+- When the VFD does not answer: swap the two wires RS+ and RS-, check the baud rate and the address, and switch the VFD off and on after a change of these values.
+
+warning: Work inside the VFD only with the mains switched off, and wait until its capacitors are empty.
+
+see: vfd/safety, vfd/live, spindle/feed

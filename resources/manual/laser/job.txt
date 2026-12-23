@@ -1,0 +1,34 @@
+# Cut or engrave with the laser
+keywords: laser job workflow engrave cut lightburn lasergrbl steps focus material test
+
+From the material to the finished part, step by step.
+
+## Every part
+
++ Switch on cooling and exhaust. Put on the laser goggles.
++ Put the material in and set the focus.
++ **HOME ALL**, then **Load File**.
++ Jog the head to the corner where the part should begin. Press **Zero X** and **Zero Y**.
++ Press **FRAME JOB BOUNDING BOX** in *Laser Alignment & Framing*. Does the job fit on the material?
++ Close the lid. *Laser Interlocks* must be green.
++ Press **CYCLE START**. Stay with the machine: material can catch fire.
+
+To start in the middle, select the line in the program and press **Set Next Line**. The beam comes on only where the program has it on.
+
+## Settings in LightBurn
+
+= Device | GRBL. Use **Save GCode**, not **Start**
+= S value max | The same number as **S for 100% Power**, usually 1000
+= Origin | Front left
+
+BreakoutCut runs the saved file. LightBurn does not control the machine directly.
+
+## Find power and speed
+
++ Draw ten small squares with different power and speed in your CAM program.
++ Run them on scrap of the same material.
++ Use **Power** in the section *Laser Power* for fine changes while the program runs.
+
+warning: Never cut PVC or vinyl. The smoke contains chlorine: it is poisonous and destroys the machine.
+
+see: laser/power, laser/framing, program/run

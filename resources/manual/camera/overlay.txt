@@ -1,0 +1,31 @@
+# Program on the camera picture
+keywords: camera overlay crosshair target zero work xy at camera opacity g-code on workpiece live picture pan zoom locked exit
+
+With a calibrated camera you see the program lying on the real workpiece, before you cut.
+
+image: camera_overlay.png
+@ 142,16,100,19 | left top 4 | Overlay on | Click it to go back to the normal view.
+@ 214,43,110,18 | right top 4 | Locked | The view follows the camera.
+@ 427,234,30,30 | left dot | Crosshair | The middle of the camera picture.
+@ 444,0,7,132 | right dot | Program | Drawn in its real place and size.
+@ 16,419,212,26 | left | Opacity | Lower: more of the program, less picture.
+@ 321,470,62,20 | right | State | Green: ready to use.
+@ 11,495,248,20 | left | Target | Work position under the crosshair.
+@ 16,524,363,30 | right | Zero here | X 0 Y 0 is now at the crosshair.
+@ 16,559,363,26 | left | Overlay | The same as the button in the view.
+
+## Find the zero point with the camera
+
++ Jog until the crosshair is on the zero point of the workpiece, for example a corner.
++ Press **ZERO WORK XY AT CAMERA CROSSHAIR**. The offset between camera and tool is taken into account.
++ Compare the drawn program with the workpiece.
+
+Z is not changed. Set it with the probe or by hand.
+
+## Good to know
+
+- In the overlay the view cannot be moved or zoomed: it always shows what the camera sees.
+- The picture is right at the height at which the camera was calibrated.
+- **Recalibrate Camera...** further down in the section starts the two steps again.
+
+see: camera/camera, dro/probe_z, program/view_2d

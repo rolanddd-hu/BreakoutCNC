@@ -1,0 +1,25 @@
+# Spindle on a GRBL board
+keywords: grbl grblhal fluidnc rapids override 25 50 100 g0 rapid speed slower board spindle output
+
+With a GRBL, grblHAL or FluidNC board there is one more line: the speed of the rapid moves.
+
+image: spindle_grbl.png
+@ 133,51,183,23 | right top 4 | Speed control | The board makes the signal from M3 S.
+@ 18,85,399,38 | left | Start / stop | Gray: the spindle is off.
+@ 18,392,399,29 | left | Feed override | At 100 %: the feed of the program.
+@ 65,435,205,28 | right | Rapids | Speed of G0 moves. Blue is active.
+
+## Rapids
+
+= 25% | For the first run of a new program
+= 50% | In between
+= 100% | Full speed, as set in the board
+
+It works at once, also in the middle of a job. The RNR board has no such button: there the maximum speed under *Motors* counts.
+
+## The spindle on these boards
+
+- The highest and lowest speed are stored in the board, `$30` and `$31` on GRBL. Compare them with your spindle under *Board Settings*.
+- The board makes the 0-10 V signal or the PWM signal for the spindle itself.
+
+see: spindle/feed, connection/grbl_settings

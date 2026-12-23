@@ -1,0 +1,28 @@
+# Torch
+keywords: torch fire m3 m5 dry run mode floating head touch off g31 feed override pierce delay plasma manual
+
+Fire the torch by hand, try a program without the arc, and change speed and pierce delay.
+
+image: cut_torch.png
+@ 18,81,413,38 | left top 4 | Fire the torch | Click: on. Click again: off.
+@ 18,125,315,29 | right top 4 | Dry run | The program runs, the torch stays off.
+@ 18,160,413,30 | left | Find the sheet | Lowers the torch and sets Z 0 at the sheet.
+@ 18,251,182,58 | left | Speed | Now, and what the program asks for.
+@ 208,251,224,28 | right | Back to 100 % | 
+@ 208,285,223,29 | right | Feed override | 20 to 200 % of the programmed speed.
+@ 18,326,237,29 | left | Pierce delay | **0.00**: the time in the program is used.
+
+warning: **Fire torch** starts the arc at once and it stays on until you click again. Wear eye protection and keep people away.
+
+## Pierce delay
+
+The torch must burn through the sheet before it moves. The CAM program normally writes this time as `G4 P...` after `M3`. A value here replaces it for every pierce, without changing the program.
+
+- The sheet is not cut through at the start: longer.
+- A large hole, much slag: shorter.
+
+## Floating-Head Z Touch-Off
+
+The torch goes down until the switch reacts. Z 0 is set at the surface of the sheet and the torch goes up to 3.8 mm. Input, speed and offset are in the section *Initial Height Sensing*.
+
+see: cut/ihs, cut/thc, cut/job

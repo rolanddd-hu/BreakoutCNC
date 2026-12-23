@@ -1,6 +1,7 @@
 #include "ui_common/app_shell.h"
 #include "ui_common/theme.h"
 #include "ui_common/app_window.h"
+#include "ui_common/manual_window.h"
 #include "ui_common/toolpath_viewport.h"
 #include <cstdio>
 #include <imgui.h>
@@ -18,6 +19,10 @@ bool escapeTriggersEStop(const core::TelemetrySnapshot& telemetry) {
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         // A dropdown or menu: ESC closes it (ImGui only does that with keyboard navigation on). A modal dialog stays.
         ImGui::ClosePopupsExceptModals();
+        return false;
+    }
+    if (ManualWindow::hasKeyboard()) {
+        ManualWindow::requestClose();
         return false;
     }
     return !ImGui::GetIO().WantTextInput; // A text field: ESC leaves it
@@ -86,9 +91,8 @@ void installCloseHandling(AppWindow& window, core::IMotionController& controller
     window.setCloseInterceptor(
         [&controller, &force_close]() {
             if (force_close) return true;
-            const auto s = controller.getTelemetry().state;
-            return !(s == core::ControllerState::RunningGCode || s == core::ControllerState::DwellPierce ||
-                     s == core::ControllerState::Jogging);
+            const auto t = controller.getTelemetry();
+            return !(t.jobRunning() || t.state == core::ControllerState::Jogging);
         },
         [&show_confirm]() { show_confirm = true; });
     window.setOnCloseCallback([&controller, save_settings]() {

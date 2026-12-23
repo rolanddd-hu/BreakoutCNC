@@ -43,11 +43,12 @@ struct MachineCheckInput {
         std::array<bool, 4>   travel_known{};          // $130-$133 with the homing direction (app machine frame)
         std::array<double, 4> travel_min{}, travel_max{};
         bool        soft_limits = false;               // $20
+        bool        laser_mode = false;                // $32
         bool operator==(const BoardLimits& o) const {
             return known == o.known && name == o.name && axis_count == o.axis_count && aux_outputs == o.aux_outputs &&
                    rates_known == o.rates_known && max_rate_mm_min == o.max_rate_mm_min &&
                    travel_known == o.travel_known && travel_min == o.travel_min && travel_max == o.travel_max &&
-                   soft_limits == o.soft_limits;
+                   soft_limits == o.soft_limits && laser_mode == o.laser_mode;
         }
     } board;
 };

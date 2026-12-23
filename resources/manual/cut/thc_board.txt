@@ -1,0 +1,20 @@
+# THC on a GRBL-family board
+keywords: thc on the board grblhal plasma plugin arc voltage fluidnc grbl switch thc off plasma mode threshold retries board settings
+
+A grblHAL board with the plasma plugin controls the torch height itself. The section then shows what the board reports.
+
+image: cut_thc_board.png
+@ 14,135,288,23 | left top 4 | State | A word lights up while it is active.
+@ 13,158,112,23 | right top 4 | Arc voltage | Measured by the board.
+@ 13,181,408,40 | left | Not used | The settings of the page before have no effect here.
+@ 14,282,414,204 | right | Plasma group | In *Board Settings*. Stored in the board.
+
+## Which board can do it?
+
+= RNR board | The application controls the height, see *Torch Height Control*
+= grblHAL with plasma plugin | The board does it
+= Other grblHAL, FluidNC, GRBL 1.1 | No height control. You can cut with a fixed height or with a stand-alone THC that moves Z by itself.
+
+On a board without height control the section shows the button **Switch THC off** while THC is still on. Until you press it, plasma programs do not start.
+
+see: cut/thc, connection/grbl_settings

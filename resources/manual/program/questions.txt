@@ -1,0 +1,29 @@
+# Questions the application asks
+keywords: dialog question popup spindle not running start without spindle exit confirm close wrong machine mismatch target load anyway
+
+Some actions need your decision first. These dialogs wait until you press one of their buttons.
+
+image: program_questions.png
+@ 8,95,200,36 | left bottom 4 | Start with the last speed | Starts the spindle with this speed, then the program.
+@ 216,95,180,36 | right top 4 | Start without spindle | Runs with the spindle off, for example a test in the air.
+@ 404,95,100,36 | right bottom | Cancel | Nothing starts.
+
+## Spindle Not Running
+
+BreakoutMill asks this when you start a program in the middle and the spindle is off. The M3 at the beginning of the program would be skipped, and the tool would go into the material without turning.
+
+## Confirm Exit While Running
+
+You closed the window while the machine moves.
+
+= E-STOP & EXIT PROGRAM | Stops everything at once and closes the application. Home the machine again next time.
+= CANCEL (KEEP RUNNING) | The job goes on, the window stays open.
+
+## Machine Target Mismatch Warning
+
+The file looks as if it was made for another kind of machine, for example a program for a mill in BreakoutCut. The dialog lists what it found in the file.
+
+= Load File Anyway | Loads the program. Read it first: it could switch the wrong output or move Z in an unexpected way.
+= Cancel | The present program stays.
+
+see: program/panel, program/run

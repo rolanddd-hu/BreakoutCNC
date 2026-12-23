@@ -1,0 +1,43 @@
+# Safety
+keywords: safety danger emergency stop e-stop protection goggles hazard limits remote warning rules person
+
+A CNC machine can injure you and it cannot see you. Please read this page before you connect a machine.
+
+## The emergency stop
+
+- The machine needs a real E-stop button within reach. It must cut the power of the drives and of the spindle, torch or laser **directly**, without the PC.
+- The red button on the screen, `Esc` and the remote page on the phone are extra help. They need a working PC, cable and program.
+- An E-stop input tells the application that the button was pressed. It does not replace the button.
+
+## Before you start the machine
+
++ Does the E-stop work? Press it.
++ Is the workpiece clamped? Are clamps, keys and the touch plate out of the way?
++ Are the zero point and the tool right?
++ Goggles on, sleeves and long hair tied back, no gloves at a turning spindle.
++ Nobody in the working area of the machine.
+
+## What starts a movement
+
+= CYCLE START | The program, also after a pause
+= Jog buttons, arrow keys, joystick | As long as you hold them. A step runs to its end.
+= HOME ALL, H, GO TO ZERO, PROBE Z | One click is enough
+= Send MDI, macro buttons, scripts | At once
+= Probing, calibration, machine test | At once, after their button
+
+The spindle, torch or laser can also be switched on by hand, by a command, a script and by **Turn on** in *Inputs & Outputs*.
+
+## What the application watches
+
+- End switches and soft limits, when they are set up
+- Machine coordinates before homing
+- Errors in the program, before it starts
+- The connection to the board. When it is lost the job stops.
+
+It does **not** know clamps, the workpiece, the length of a tool that you did not measure, or your hands.
+
+## Keep an eye on it
+
+Never leave a running machine alone. Plasma and laser can start a fire, and chips of wood too.
+
+see: start/status, limits/estop_homing, start/first_setup, dro/alarm

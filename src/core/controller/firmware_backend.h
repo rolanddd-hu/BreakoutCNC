@@ -52,7 +52,7 @@ public:
     void startHoming(int axis) override;
     bool startProbeMove(size_t axis, const std::array<double, 4>& start_work, const std::array<double, 4>& end_work,
                         double feed_mm_min) override;
-    bool startJob(size_t start_seg, bool resume_in_place) override;
+    bool startJob(size_t start_seg, JobStartMode mode) override;
     bool resumeHeldJob() override;
     void pauseJob() override;
     bool controlledStop() override;
@@ -66,6 +66,7 @@ public:
 
     // The board was closed: what it reported no longer applies
     void onBoardClosedLocked() { fw_arc_failed_seen_ = 0; }
+    std::string limit_held_message_; // Shown after a reset with a limit switch still pressed, until it is released
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -73,13 +74,15 @@ private:
     // Board reports and path events (worker tick)
     void fwTickLocked();
     void fwHandleEventLocked(const motion::PathEvent& e);
+    void enableAfterReset(); // The board is ready: out of the E-stop state
+    bool enable_after_recovery_ = false; // RESET E-STOP started the recovery (Unlock only clears the board's alarm)
     // Manual moves (work coordinates, like the slice planner's input) on a firmware board
     bool fwStartManualMovesLocked(const std::vector<ToolpathSegment>& moves, ControllerState state,
                                   const motion::OutputRequest* during = nullptr);
     void fwApplyOutputsLocked(uint8_t logical_mask);
     void fwSpindleSpeedChangedLocked();
     void fwToolChangeLocked(const ToolpathSegment& seg);
-    bool fwStartJobLocked(size_t start_seg, bool resume_in_place);
+    bool fwStartJobLocked(size_t start_seg, JobStartMode mode);
     double fwAxisMaxVelocityLocked(size_t axis) const;
 
     MachineController& mc_;

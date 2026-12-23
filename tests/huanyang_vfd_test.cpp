@@ -13,12 +13,57 @@
 
 using namespace rnr;
 
-// In-memory RS-485 link: every request is answered with its own bytes (a valid frame with the same CRC), and every
-// request is recorded so a test can see what the driver sent
+// In-memory RS-485 link with a simulated VFD: answers with the frames a Huanyang VFD sends (see
+// docs/protocol/HUANYANG_VFD_PROTOCOL.md section 4), and records every request so a test can see what the driver sent
 struct FakeVfdLink {
     std::mutex m;
     std::vector<std::vector<uint8_t>> frames;
     std::deque<uint8_t> rx;
+    bool     running  = false;
+    uint16_t freq_raw = 0; // 0.01 Hz
+
+    uint16_t statusValue(uint8_t code) const {
+        const uint16_t out_freq = running ? freq_raw : 0;
+        switch (code) {
+            case 0x00: return freq_raw;
+            case 0x01: return out_freq;
+            case 0x02: return running ? 21 : 0;                        // 2.1 A
+            case 0x03: return static_cast<uint16_t>(out_freq * 60 / 100); // 2-pole motor
+            case 0x04: return 3110;                                    // 311.0 V
+            case 0x05: return running ? 1100 : 0;                      // 110.0 V
+            case 0x07: return 280;                                     // 28.0 C
+            default:   return 0;
+        }
+    }
+
+    // Called with m held
+    void answer(const uint8_t* req, size_t n) {
+        if (n < 6) return;
+        std::vector<uint8_t> r;
+        switch (req[1]) {
+            case 0x01: // Parameter read: the PD number, then the value
+                r = {req[0], 0x01, 0x03, req[3], 0x00, 0x00};
+                break;
+            case 0x03: // Run / stop: one status byte
+                running = (req[3] != 0x08);
+                r = {req[0], 0x03, 0x01, static_cast<uint8_t>(running ? 0x09 : 0x00)};
+                break;
+            case 0x04: { // Status: the status code, then the value
+                const uint16_t v = statusValue(req[3]);
+                r = {req[0], 0x04, 0x03, req[3], static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v & 0xFF)};
+                break;
+            }
+            case 0x05: // Set frequency
+                freq_raw = static_cast<uint16_t>((req[3] << 8) | req[4]);
+                r = {req[0], 0x05, 0x02, req[3], req[4]};
+                break;
+            default: return;
+        }
+        const uint16_t crc = HuanyangVfdController::calculateCrc16(r.data(), r.size());
+        r.push_back(static_cast<uint8_t>(crc & 0xFF));
+        r.push_back(static_cast<uint8_t>(crc >> 8));
+        rx.insert(rx.end(), r.begin(), r.end());
+    }
 };
 
 class FakeVfdStream : public transport::IByteStream {
@@ -40,7 +85,7 @@ public:
     bool write(const uint8_t* data, size_t n) override {
         std::lock_guard<std::mutex> lock(link_->m);
         link_->frames.emplace_back(data, data + n);
-        link_->rx.insert(link_->rx.end(), data, data + n);
+        link_->answer(data, n);
         return true;
     }
     void flushInput() override { std::lock_guard<std::mutex> lock(link_->m); link_->rx.clear(); }
@@ -79,6 +124,42 @@ void testStopSendsStopFrame() {
     assert(!vfd.isRunning());
     assert(lastRunControl(*link) == 0x08);
     std::cout << "  -> Stop frame sent before the driver ended." << std::endl;
+}
+
+// The status polls keep the link alive: it must stay connected past the 3 s window without any run / stop command,
+// and the values must come from the right bytes of the reply
+void testStatusPollingKeepsConnection() {
+    std::cout << "[TEST] Status polling keeps the VFD connected and reads its values..." << std::endl;
+    auto link = std::make_shared<FakeVfdLink>();
+    HuanyangVfdController vfd;
+    vfd.setStreamFactory([link] { return std::make_unique<FakeVfdStream>(link); });
+    HuanyangVfdConfig cfg;
+    cfg.enabled = true;
+    cfg.port_name = "FAKE";
+    cfg.max_rpm = 24000;
+    cfg.min_rpm = 6000;
+    assert(vfd.start(cfg));
+    for (int i = 0; i < 200 && !vfd.isConnected(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(vfd.isConnected());
+    for (int i = 0; i < 400; ++i) { // 4 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(vfd.isConnected());
+    }
+    vfd.setRpm(12000);
+    vfd.setRun(true, false);
+    for (int i = 0; i < 300 && vfd.getTelemetry().actual_rpm != 12000; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000)); // Every value polled once more at speed
+    const auto t = vfd.getTelemetry();
+    assert(t.connected && !t.anyAlarm());
+    assert(t.comm_errors == 0);
+    assert(t.actual_rpm == 12000);
+    assert(std::abs(t.actual_freq_hz - 200.0f) < 1e-3f);
+    assert(std::abs(t.actual_amps - 2.1f) < 1e-3f);
+    assert(std::abs(t.dc_bus_volts - 311.0f) < 1e-3f);
+    assert(std::abs(t.ac_out_volts - 110.0f) < 1e-3f);
+    assert(std::abs(t.temperature_c - 28.0f) < 1e-3f);
+    vfd.stop();
+    std::cout << "  -> Stayed connected, all values read." << std::endl;
 }
 
 void testCrcCalculation() {
@@ -244,6 +325,7 @@ int main() {
     testSpeedMonitor();
     testReadingLimitsAndParameters();
     testStopSendsStopFrame();
+    testStatusPollingKeepsConnection();
 
     std::cout << "\nALL HUANYANG VFD TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;

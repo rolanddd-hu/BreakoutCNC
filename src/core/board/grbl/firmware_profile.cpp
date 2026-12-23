@@ -35,6 +35,7 @@ std::string FirmwareProfile::describe() const {
     std::string ver = version_text;
     const size_t colon = ver.find(':');
     if (colon != std::string::npos) ver = ver.substr(0, colon);
+    while (!ver.empty() && ver.back() == ' ') ver.pop_back(); // FluidNC 4: "... (esp32s3-wifi) :"
     if (flavour == Flavour::FluidNC && ver.find("FluidNC") != std::string::npos) {
         const size_t at = ver.find("FluidNC");
         return ver.substr(at); // "FluidNC v3.7.8"
@@ -51,13 +52,11 @@ FirmwareProfile defaultProfile(Flavour f) {
         case Flavour::Grbl11:
             p.planner_blocks = 15;
             p.rx_buffer_bytes = 128;
-            p.max_line_chars = 80;
             p.has_mist = false;
             break;
         case Flavour::GrblHal:
             p.planner_blocks = 16;
             p.rx_buffer_bytes = 128; // Until [OPT:] says more (GRBL_FAMILY_PLAN.md section 18, item 4)
-            p.max_line_chars = 80;
             p.has_mist = true;
             p.reports_homed = true;
             p.home_single_axis = true;
@@ -65,7 +64,6 @@ FirmwareProfile defaultProfile(Flavour f) {
         case Flavour::FluidNC:
             p.planner_blocks = 16;
             p.rx_buffer_bytes = 128;
-            p.max_line_chars = 80;
             p.has_mist = true;
             p.home_single_axis = true;
             break;
@@ -139,7 +137,7 @@ void applyBuildInfo(FirmwareProfile& p, const std::string& tag, const std::strin
             return false;
         };
         p.settings_enumeration = hasOpt("ENUMS");
-        p.top_bit_realtime = hasOpt("RT+");
+        p.top_bit_realtime = true; // Every grblHAL takes them. With RT- it reads ? ! ~ after a $ command as text
         if (hasOpt("THC")) { // The plasma plugin adds THC while a mode is active
             p.plasma_plugin = true;
             p.board_thc = true;
@@ -184,13 +182,17 @@ void applyBuildInfo(FirmwareProfile& p, const std::string& tag, const std::strin
 void applyNumberedSetting(FirmwareProfile& p, int n, double v) {
     if (n == 13) p.reports_inches = v != 0.0;
     else if (n == 20) p.soft_limits = v != 0.0;
+    else if (n == 21) p.hard_limits = (static_cast<long>(v) & 1) != 0;
     else if (n == 22) p.homing_enabled = static_cast<long>(v) != 0;
     else if (n == 23) p.homing_dir_invert_mask = static_cast<uint8_t>(v);
     else if (n == 30) p.max_spindle_rpm = v > 0.0 ? v : 1000.0;
     else if (n == 31) p.min_spindle_rpm = v;
     else if (n == 32) p.laser_mode = v != 0.0;
     else if (n >= 100 && n <= 103) p.steps_per_mm[static_cast<size_t>(n - 100)] = v;
-    else if (n >= 110 && n <= 113) p.max_rate_mm_min[static_cast<size_t>(n - 110)] = v;
+    else if (n >= 110 && n <= 113) {
+        p.max_rate_mm_min[static_cast<size_t>(n - 110)] = v;
+        p.rates_read = true;
+    }
     else if (n >= 120 && n <= 123) p.accel_mm_s2[static_cast<size_t>(n - 120)] = v;
     else if (n >= 130 && n <= 133) p.max_travel_mm[static_cast<size_t>(n - 130)] = v;
     else if (n == 350 && p.plasma_plugin) {
@@ -240,7 +242,7 @@ BoardCapabilities firmwareCapabilities(Flavour f, const FirmwareProfile* detecte
 
     c.spindle_pwm = p.variable_spindle;
     c.spindle_direction = true;
-    c.estop_input = (f == Flavour::GrblHal);
+    c.estop_input = (f == Flavour::GrblHal || f == Flavour::FluidNC);
     c.estop_keeps_position = false;
     c.mist_output = p.has_mist;
     c.aux_outputs = (f == Flavour::Grbl11) ? 0 : p.aux_outputs;
@@ -275,12 +277,14 @@ BoardCapabilities firmwareCapabilities(Flavour f, const FirmwareProfile* detecte
     in("limit_z", "Z limit", IoRole::LimitZ, 'Z');
     if (c.axis_count > 3) in("limit_a", "A limit", IoRole::LimitA, 'A');
     in("probe", "Probe", IoRole::Probe, 'P');
-    if (f == Flavour::FluidNC || f == Flavour::GrblHal) in("toolsetter", "Tool setter", IoRole::ToolSetter, 'T');
+    if (f == Flavour::FluidNC) in("toolsetter", "Tool setter", IoRole::ToolSetter, 'T');
+    if (f == Flavour::GrblHal) in("optional_stop", "Optional stop", IoRole::None, 'T');
     in("door", "Door", IoRole::Door, 'D');
     in("hold", "Feed hold", IoRole::FeedHold, 'H');
     in("start", "Cycle start", IoRole::CycleStart, 'S');
     in("reset", "Reset", IoRole::Reset, 'R');
-    if (f == Flavour::GrblHal) in("estop", "E-stop", IoRole::EStop, 'E');
+    if (c.estop_input) in("estop", "E-stop", IoRole::EStop, 'E');
+    if (c.estop_input) in("motor_fault", f == Flavour::GrblHal ? "Motor fault" : "Fault", IoRole::None, 'F');
     if (c.board_thc) {
         // Plasma plugin signals come in the THC: status field (status_letter 0: not a Pn: input)
         in("arc_ok", "Arc OK", IoRole::ArcOk, 0);

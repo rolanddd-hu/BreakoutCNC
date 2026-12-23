@@ -1,4 +1,5 @@
 #include "ui_common/board_panels.h"
+#include "ui_common/settings_search.h"
 #include "core/util/utf8_path.h"
 #include "breakout_version.h"
 #include "core/board/board_registry.h"
@@ -394,11 +395,15 @@ std::string shortUnit(const std::string& u) {
     return u;
 }
 
+bool settingMatches(const SettingsSearch& search, const board::grbl::SettingItem& it) {
+    return search.matches(it.id + " " + it.name + " " + it.group + " " + it.description);
+}
+
 // Board Settings, one card per group: a framed header with the number of settings, then a table without borders. Columns: the setting number (dimmed, so the names start in one column), the name (wraps), and the
 // value field with its unit attached on the right. The row under the mouse is highlighted; a changed value that is not
 // written yet is shown in the warning colour (name and field border).
 void renderSettingGroups(const board::grbl::SettingsSnapshot& st, std::map<std::string, std::string>& edits,
-                         bool at_rest) {
+                         bool at_rest, bool open_groups) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const float frame_h = ImGui::GetFrameHeight();
     float unit_w = 0.0f;
@@ -441,6 +446,7 @@ void renderSettingGroups(const board::grbl::SettingsSnapshot& st, std::map<std::
             ImGui::PushStyleColor(ImGuiCol_Header, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
             ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgActive));
+            if (open_groups) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
             const bool open = ImGui::TreeNodeEx("##Group", ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth |
                                                                ImGuiTreeNodeFlags_AllowOverlap |
                                                                ImGuiTreeNodeFlags_NoTreePushOnOpen,
@@ -491,7 +497,9 @@ void renderSettingGroups(const board::grbl::SettingsSnapshot& st, std::map<std::
         ImGui::PopTextWrapPos();
         if (ImGui::IsItemHovered() && (!it.description.empty() || it.needs_restart)) {
             ImGui::SetTooltip("%s%s%s", it.description.c_str(), it.description.empty() ? "" : "\n",
-                              it.needs_restart ? "The board must be restarted for this change." : "");
+                              !it.needs_restart ? ""
+                              : st.yaml ? "Change this in the configuration file on the board, then restart it."
+                                        : "The board must be restarted for this change.");
         }
 
         // Value field with the unit as a suffix inside the same frame
@@ -536,7 +544,13 @@ void renderSettingGroups(const board::grbl::SettingsSnapshot& st, std::map<std::
 }
 } // namespace
 
-void renderFirmwareSettings(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry) {
+bool firmwareSettingsMatch(const core::IMotionController& controller, const SettingsSearch& search) {
+    const auto st = controller.getFirmwareSettings();
+    return std::any_of(st.items.begin(), st.items.end(), [&](const auto& it) { return settingMatches(search, it); });
+}
+
+void renderFirmwareSettings(core::IMotionController& controller, const core::TelemetrySnapshot& telemetry,
+                            const SettingsSearch* search) {
     static std::map<std::string, std::string> edits;
     static uint64_t seen_revision = ~0ULL;
     static std::string note;
@@ -610,6 +624,10 @@ void renderFirmwareSettings(core::IMotionController& controller, const core::Tel
     ImGui::PushTextWrapPos(0.0f);
     if (!st.status.empty()) ImGui::TextDisabled("%s", st.status.c_str());
     if (!note.empty()) ImGui::TextColored(theme::pal().text_info, "%s", note.c_str());
+    if (st.yaml) {
+        ImGui::TextDisabled("Changes work at once, but FluidNC forgets them when it restarts. To keep them, put them into "
+                            "the configuration file on the board. Pins can only be changed in that file.");
+    }
     if (!at_rest) ImGui::TextColored(theme::pal().text_warn, "Settings can be changed only while the machine is idle.");
     ImGui::PopTextWrapPos();
 
@@ -628,8 +646,16 @@ void renderFirmwareSettings(core::IMotionController& controller, const core::Tel
 
     // The board's group names ("Probing", "Spindle", ...) are also section headers of the settings window: without
     // an ID scope of their own their tree nodes had the same ID as those headers (ImGui "conflicting ID" error)
-    ImGui::PushID("##BoardSettingsList");
-    renderSettingGroups(st, edits, at_rest);
+    if (search && search->active() && firmwareSettingsMatch(controller, *search)) {
+        // Only the settings found, with their groups open (an ID of its own: the groups of the full list keep their state)
+        auto found = st;
+        std::erase_if(found.items, [&](const auto& it) { return !settingMatches(*search, it); });
+        ImGui::PushID("##BoardSettingsFound");
+        renderSettingGroups(found, edits, at_rest, true);
+    } else {
+        ImGui::PushID("##BoardSettingsList");
+        renderSettingGroups(st, edits, at_rest, false);
+    }
     ImGui::PopID();
 }
 

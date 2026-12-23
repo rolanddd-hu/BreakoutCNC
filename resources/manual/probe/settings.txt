@@ -1,0 +1,38 @@
+# Probe Settings
+keywords: probe settings pin input in5 active low plate thickness tip diameter search feed latch feed max search travel retract distance surface depth clearance xy z probe depth hole bore hint approx workpiece
+
+The sizes and speeds used by all probing routines.
+
+image: probe_settings.png
+@ 18,47,238,29 | left top 4 | Probe pin | The input of the probe, normally IN5.
+@ 260,47,100,29 | right top 4 | Active low | Change it when the state is the wrong way round.
+@ 18,137,74,29 | left | Plate thickness | Measure it with a caliper.
+@ 18,172,74,29 | right bottom 4 | Tip diameter | The ball of the probe, or the tool.
+@ 18,262,74,29 | left | Search feed | Speed of the first touch.
+@ 18,297,74,29 | right top 4 | Latch feed | Speed of the second, exact touch.
+@ 18,332,74,29 | left | Longest way | Nothing touched by then: it stops.
+@ 18,367,74,29 | right bottom 4 | Retract | Way back between the two touches.
+@ 18,402,74,29 | left | Surface: depth | How far below Z 0 it searches.
+@ 18,437,74,29 | right bottom 4 | Surface: height | Height between the points.
+@ 18,527,74,29 | right top 4 | XY clearance | For outside corners, see below.
+@ 18,562,74,29 | left | Z probe depth | How far the probe goes down beside a part.
+@ 18,597,74,29 | right bottom 4 | Hole size | About the diameter of the hole.
+@ 18,632,74,64 | left | Part size | About the width in X and Y.
+
+## Check the probe input
+
++ Open the section *Probing*. Nothing touches: the state must be **READY (open circuit)**.
++ Touch the plate with the clip: the state must change to **CONTACT**.
++ The other way round? Change **Active Low**.
+
+## Good values to begin with
+
+= Search feed | 200 to 300 mm/min
+= Latch feed | 50 to 80 mm/min. Slower is more exact.
+= Retract distance | 2 to 3 mm
+
+note: **XY Clearance** is for the corners in *OUTSIDE*. The probe may start at most this far from the corner, and it keeps this distance on its way around it.
+
+warning: A wrong plate thickness shifts the Z zero by the same amount: the tool then cuts too deep or in the air.
+
+see: dro/probe_z, probe/outside, probe/center, probe/surface, tools/table

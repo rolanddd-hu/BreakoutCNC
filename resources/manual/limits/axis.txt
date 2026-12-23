@@ -1,0 +1,40 @@
+# Switches and limits of an axis
+keywords: axis limits homing home pin limit pin minus plus active low home direction pull-off homing speed soft limits min max enable travel nc no switch
+
+Every axis has such a card. The picture shows X.
+
+image: limits_axis.png
+@ 18,43,296,29 | left top 4 | Home pin | The input of the home switch. 0: none.
+@ 318,43,100,29 | right top 4 | Active low | Ticked: pressed when the input is **off**.
+@ 18,78,298,64 | left | Limit pins | Switches at the two ends. 0: none.
+@ 18,167,111,29 | right | Home direction | Ticked: homing goes towards minus.
+@ 18,202,74,29 | left | Pull-off | Way back from the switch after homing.
+@ 18,237,74,29 | right bottom 4 | Homing speed | Slow enough to stop in time.
+@ 18,291,141,29 | left | Soft limits | Refuses programs that leave the travel.
+@ 18,326,74,64 | right | Travel | The two ends, in machine coordinates.
+
+## One switch for two jobs
+
+The home switch can be the limit switch of the same side too: enter the same input number twice.
+
+## Which switches?
+
+Switches that **open** when they are pressed (NC) are safer: a broken cable is noticed at once. Tick **Active Low** for them. Then test it: with nothing pressed the lamp in the strip must be off.
+
+## Set the soft limits
+
++ Home the machine.
++ Jog the axis to its other end, a few millimetres before it stops.
++ Read the machine position (**MPos**) and enter it as **Soft Limit Max**. In the picture it is 600 mm.
++ Enter the other end as **Soft Limit Min**, usually 0.
++ Tick **Enable Soft Limits**.
+
+A program that leaves this range does not start. The program check shows the line.
+
+## Good to know
+
+- Z normally homes **up**, so its home direction is plus: do not tick **Home Dir (-)** there.
+- For the first homing use a low speed and keep a hand on the E-stop.
+- On a GRBL-family board these values are in the board: see *Board Settings*.
+
+see: limits/endstops, limits/estop_homing, dro/alarm, io/inputs
