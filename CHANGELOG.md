@@ -3,7 +3,12 @@
 All notable changes to BreakoutCNC are listed here. The version number is set once, in `project(VERSION ...)` in
 [CMakeLists.txt](CMakeLists.txt); the window titles and the `.exe` file properties pick it up from there.
 
-## 0.5 (in development)
+## 0.5
+
+### After updating
+- **Run the End Stop Check once** (*Limits & Homing*). Homing is locked until then.
+- **With a floating head** (BreakoutCut), measure the travel of the head until its switch trips and enter it as **Floating Head
+  Switch Offset** (*Initial Height Sensing*). It is 0 by default, and the torch then cuts too low by that travel.
 
 ### Added
 - **User manual in the application** (**F1**, or the **?** button in the title bar): searchable, with a tree of pages and

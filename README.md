@@ -10,7 +10,8 @@ Open-source PC control software for hobby CNC machines. The two applications are
 
 BreakoutCNC drives the **RNR Eco Motion 2.0** USB motion board (VID `A720`, PID `F803`, the red/blue STM32 board sold
 as a Mach3 USB controller). The PC plans the motion and streams it to the board, so the board's original
-Mach3 plugin is not needed. A built-in simulator lets you try everything without hardware.
+Mach3 plugin is not needed. Since version 0.5 it also drives **GRBL 1.1**, **grblHAL** and **FluidNC** boards over USB
+serial or the network. A built-in simulator lets you try everything without hardware.
 
 > **Experimental.** This is an early release (see the [changelog](CHANGELOG.md)). Read the [safety notice](#safety) before
 > connecting it to a machine.
@@ -21,7 +22,8 @@ Mach3 plugin is not needed. A built-in simulator lets you try everything without
 
 - G-code parser and look-ahead trajectory planner, feed hold / resume, feed and spindle overrides, MDI.
 - Work offsets G54-G59, G92, G53, G28 / G30, tool table with tool length offsets.
-- Homing, soft limits, E-Stop and limit handling, gantry slaving of the A axis to X or Y.
+- Homing, soft limits, E-Stop and limit handling, gantry slaving of the A axis to X or Y. The End Stop Check tests every
+  switch by hand before the first homing.
 - Probing: Z touch-off, edge / corner / bore / boss / slot / web probing scripts, height-map surface probing with
   toolpath warping.
 - Huanyang VFD spindle control over RS-485 (Modbus), with speed monitoring and reading limits.
@@ -32,6 +34,9 @@ Mach3 plugin is not needed. A built-in simulator lets you try everything without
   macros and Lua. The bottom strip shows every pin with its function.
 - Mach3 profile import: motor tuning, homing, limits, slaving, spindle, RNR and Huanyang VFD plugin settings.
 - Camera view with a toolpath overlay and an optional MJPEG stream for remote monitoring.
+- GRBL-family boards: board settings with backup and restore, a board console, and a test mode with emulated boards
+  (`--fake-board`).
+- User manual in the application (F1): searchable, with labelled screenshots.
 - 2D / 3D toolpath view, on-screen and keyboard jogging (hold Ctrl for single steps in continuous mode).
 - Dark and light theme (sun / moon button in the title bar), macro buttons in your own colors.
 
@@ -62,10 +67,11 @@ laser can fire.
 |---|---|
 | BreakoutMill with the RNR board | Tested against the board on the bench; not yet run on a real machine |
 | BreakoutCut: plasma and laser | Simulator only, **not tested on a real cutting machine** |
-| Huanyang VFD | Protocol tested in unit tests; parameter read-back not yet checked on a real VFD |
+| Huanyang VFD | Speed control and bus voltage confirmed on a real VFD; current and temperature readings, parameter read-back and the E-stop after a lost connection not yet |
 | Windows 10 / 11 (x64) | Main platform |
 | Linux / macOS | Built and unit-tested in CI, release downloads available, but **not yet tried on a real PC / Mac**. The camera works on Windows and Linux |
-| Other motion boards | Not supported yet; the driver layer is prepared ([BOARD_DRIVERS.md](docs/architecture/BOARD_DRIVERS.md)) |
+| GRBL 1.1, grblHAL and FluidNC boards | Tested over USB on bare boards (Arduino Nano, ESP32-S3) with nothing connected to them; **not yet run on a real machine**. Network connection and the grblHAL plasma plugin tested only on the emulator |
+| Other motion boards | Not supported; how to add one: [BOARD_DRIVERS.md](docs/architecture/BOARD_DRIVERS.md) |
 
 ## Download
 
