@@ -78,6 +78,7 @@ public:
     int    jog_hangs = 0;              // The next N cancelled jogs end at rest but stay in state Jog until a reset
     int    hold_hangs = 0;             // The next N feed holds end at rest but stay in Hold:1 until a reset
     double jog_queue_s = 1e9;          // Smallest time of motion that was queued while jogging (settable)
+    double jog_refill_s = 0.0;         // Largest one: what the application fills it up to (settable)
     double homing_seconds = 1.0;       // Simulated duration of a homing cycle
     int    homing_fail_code = 0;       // Homing ends with this alarm (8: switch does not release, 9: not found)
     bool   legacy_rt = true;           // grblHAL "RT+". false ("RT-"): ? ! ~ after an unread $ line are plain text
@@ -715,12 +716,16 @@ private:
             current_feed_ = 0.0;
             return;
         }
+        jog_refill_s = std::max(jog_refill_s, jogQueued());
         travel(dt);
-        if (state == "Jog" && !planner_.empty() && planner_.back().jog && planner_.back().feed > 0.0) {
-            double d = 0.0;
-            for (size_t a = 0; a < 4; ++a) d += std::pow(planner_.back().target[a] - pos[a], 2);
-            jog_queue_s = std::min(jog_queue_s, std::sqrt(d) * 60.0 / planner_.back().feed);
-        }
+        if (state == "Jog" && !planner_.empty()) jog_queue_s = std::min(jog_queue_s, jogQueued());
+    }
+    // Time of jog motion in the planner
+    double jogQueued() const {
+        if (planner_.empty() || !planner_.back().jog || planner_.back().feed <= 0.0) return 0.0;
+        double d = 0.0;
+        for (size_t a = 0; a < 4; ++a) d += std::pow(planner_.back().target[a] - pos[a], 2);
+        return std::sqrt(d) * 60.0 / planner_.back().feed;
     }
     bool suspended() const { return jog_cancel_ || state.rfind("Hold", 0) == 0 || state.rfind("Door", 0) == 0; }
 

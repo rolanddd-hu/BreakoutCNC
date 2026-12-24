@@ -9,17 +9,19 @@
 #include <cstdio>
 #include <thread>
 
-// Measures how long the computer keeps threads waiting that want to run every 5 ms. Several: a delay can hit one alone
+// Measures how late the computer wakes threads that sleep for 5 ms, and for 25 ms like the controller: some systems wake a
+// thread the later the longer it sleeps. Several: a delay can hit one alone
 class HostWatch {
 public:
-    static constexpr int kHeldUpMs = 40; // The controller ticks every 25 ms and keeps 75 ms queued
+    static constexpr int kHeldUpMs = 35; // The controller ticks every 25 ms and keeps 75 ms queued
     HostWatch() {
         for (size_t i = 0; i < threads_.size(); ++i) threads_[i] = std::thread([this, i] {
+            const std::chrono::milliseconds sleep(i % 2 ? 25 : 5);
             auto last = std::chrono::steady_clock::now();
             while (!stop_) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(sleep);
                 const auto now = std::chrono::steady_clock::now();
-                const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
+                const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last - sleep).count());
                 longest_ms_[i] = std::max(longest_ms_[i].load(), ms);
                 last = now;
             }
@@ -37,6 +39,9 @@ public:
         return ms;
     }
     bool heldUp() const { return longestMs() > kHeldUpMs; }
+    void restart() {
+        for (auto& l : longest_ms_) l = 0;
+    }
 private:
     std::atomic<bool> stop_{false};
     std::array<std::atomic<int>, 4> longest_ms_{};

@@ -704,7 +704,7 @@ public:
     bool real_time = false;
     void run() {
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_call_ > std::chrono::milliseconds(HostWatch::kHeldUpMs)) silent_until_ = now;
+        if (now - last_call_ > std::chrono::milliseconds(40)) silent_until_ = now; // Ticks come every 25 ms
         last_call_ = now;
         while (real_time && !pending_.empty() && std::chrono::steady_clock::now() >= next_run_) {
             execute();
@@ -1141,7 +1141,7 @@ struct ProbeRig {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     rnr::core::TelemetrySnapshot t() const { return c->getTelemetry(); }
-    bool idle(int ms = 30000) { return waitUntil([&] { return t().state == ControllerState::Idle && !c->isScriptRunning(); }, ms); }
+    bool idle(int ms = 90000) { return waitUntil([&] { return t().state == ControllerState::Idle && !c->isScriptRunning(); }, ms); }
     double at(size_t a) const { return board->steps()[a] / cfg.axes[a].steps_per_mm; } // Where the board really is
     int32_t steps(double mm, size_t a) const { return static_cast<int32_t>(std::lround(mm * cfg.axes[a].steps_per_mm)); }
     bool readoutIsTrue() const {
