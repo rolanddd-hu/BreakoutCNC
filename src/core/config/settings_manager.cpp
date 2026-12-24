@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <algorithm>
 #include <filesystem>
@@ -108,6 +109,14 @@ struct Field {
 
 constexpr double kNoLimit = std::numeric_limits<double>::infinity();
 
+// A decimal setting. false: damaged ("nan", "inf", a number no setting can have), the value in use stays
+bool readDecimal(const std::string& val, double& out) {
+    const double v = std::atof(val.c_str());
+    if (!(std::abs(v) <= 1e9)) return false;
+    out = v;
+    return true;
+}
+
 // A field bound through an accessor: [](auto& s) -> auto& { return s.ui.window_width; }. Numbers are limited to
 // [lo, hi] when loaded (enums too); text can be transformed when loaded (old script folder names).
 template <typename Acc>
@@ -124,13 +133,18 @@ Field field(const char* section, const char* key, Acc acc, double lo = -kNoLimit
         } else if constexpr (std::is_enum_v<T>) {
             target = static_cast<T>(static_cast<int>(std::clamp<double>(std::atoi(val.c_str()), lo, hi)));
         } else if constexpr (std::is_floating_point_v<T>) {
-            target = static_cast<T>(std::clamp(std::atof(val.c_str()), lo, hi));
+            double v = 0.0;
+            if (readDecimal(val, v)) target = static_cast<T>(std::clamp(v, lo, hi));
         } else {
-            // Integers: limited when a range is given, otherwise converted as before (std::atol, then the type)
+            // Integers: limited when a range is given, otherwise a number the type cannot hold is left out
             const long long v = std::atoll(val.c_str());
-            target = (lo == -kNoLimit && hi == kNoLimit)
-                         ? static_cast<T>(v)
-                         : static_cast<T>(static_cast<long long>(std::clamp<double>(static_cast<double>(v), lo, hi)));
+            if (lo != -kNoLimit || hi != kNoLimit) {
+                const double least = std::max(lo, static_cast<double>(std::numeric_limits<T>::min()));
+                const double most  = std::min(hi, static_cast<double>(std::numeric_limits<T>::max()));
+                target = static_cast<T>(static_cast<long long>(std::clamp(static_cast<double>(v), least, most)));
+            } else if (std::in_range<T>(v)) {
+                target = static_cast<T>(v);
+            }
         }
     };
     f.save = [acc](std::ostream& os, const PersistentSettings& s) {
@@ -166,9 +180,11 @@ AxisField axisField(const char* key, Acc acc) {
         if constexpr (std::is_same_v<T, bool>) {
             target = toBool(val);
         } else if constexpr (std::is_floating_point_v<T>) {
-            target = static_cast<T>(std::atof(val.c_str()));
+            double v = 0.0;
+            if (readDecimal(val, v)) target = static_cast<T>(v);
         } else {
-            target = static_cast<T>(std::atoi(val.c_str()));
+            const int v = std::atoi(val.c_str());
+            if (std::in_range<T>(v)) target = static_cast<T>(v);
         }
     };
     f.save = [acc](std::ostream& os, const core::AxisConfig& ax) {
@@ -190,8 +206,8 @@ AxisField axisField(const char* key, Acc acc) {
 const std::vector<Field>& fields() {
     static const std::vector<Field> table = {
         // [Window]
-        field("Window", "width", UI_(window_width), 800),
-        field("Window", "height", UI_(window_height), 600),
+        field("Window", "width", UI_(window_width), 800, 16384),
+        field("Window", "height", UI_(window_height), 600, 16384),
         field("Window", "pos_x", UI_(window_pos_x)),
         field("Window", "pos_y", UI_(window_pos_y)),
         field("Window", "maximized", UI_(window_maximized)),
@@ -464,8 +480,8 @@ void loadToolEntry(core::ToolTableConfig& tt, const std::string& key, const std:
     core::ToolTableEntry e;
     const size_t p1 = val.find(';');
     const size_t p2 = (p1 == std::string::npos) ? std::string::npos : val.find(';', p1 + 1);
-    e.length_mm = std::atof(val.substr(0, p1).c_str());
-    if (p1 != std::string::npos) e.diameter_mm = std::atof(val.substr(p1 + 1, p2 - p1 - 1).c_str());
+    if (!readDecimal(val.substr(0, p1), e.length_mm)) return; // Better no length than a wrong one
+    if (p1 != std::string::npos) readDecimal(val.substr(p1 + 1, p2 - p1 - 1), e.diameter_mm);
     if (p2 != std::string::npos) e.description = trim(val.substr(p2 + 1));
     tt.tools[static_cast<uint16_t>(num)] = e;
 }
@@ -506,7 +522,8 @@ void loadWorkspaceEntry(core::MachineConfig& m, const std::string& key, const st
         const std::string prefix = "g" + std::to_string(54 + w) + "_";
         if (key.rfind(prefix, 0) != 0 || key.size() != prefix.size() + 1) continue;
         const char ax = key[prefix.size()];
-        const double d = std::atof(val.c_str());
+        double d = 0.0;
+        if (!readDecimal(val, d)) return;
         if (ax == 'x') m.workspace_offsets_mm[w][0] = d;
         else if (ax == 'y') m.workspace_offsets_mm[w][1] = d;
         else if (ax == 'z') m.workspace_offsets_mm[w][2] = d;

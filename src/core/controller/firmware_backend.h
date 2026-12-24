@@ -54,6 +54,7 @@ public:
                         double feed_mm_min) override;
     bool startJob(size_t start_seg, JobStartMode mode) override;
     bool resumeHeldJob() override;
+    void finishJob() override;
     void pauseJob() override;
     bool controlledStop() override;
     void stopMotion(bool is_estop) override;
@@ -81,7 +82,9 @@ private:
                                   const motion::OutputRequest* during = nullptr);
     void fwApplyOutputsLocked(uint8_t logical_mask);
     void fwSpindleSpeedChangedLocked();
-    void fwToolChangeLocked(const ToolpathSegment& seg);
+    void fwSpindleOffForToolChangeLocked();
+    void fwTakeProgramFrameLocked(size_t segment);
+    void fwToolChangeLocked(const ToolpathSegment& seg, bool typed); // typed: M6 from the MDI field, not from the program
     bool fwStartJobLocked(size_t start_seg, JobStartMode mode);
     double fwAxisMaxVelocityLocked(size_t axis) const;
 

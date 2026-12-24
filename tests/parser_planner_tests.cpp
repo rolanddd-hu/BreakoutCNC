@@ -240,6 +240,17 @@ void test26() {
         double z_mid_half = shm.getInterpolatedZWithSmoothness(50.0, 50.0, 0.5);
         assert(std::abs(z_mid_half - (0.5 * z_mid_bilinear + 0.5 * z_mid_bicubic)) < 1e-5);
 
+        // A plain tilted surface stays one with any smoothness (it was bent in the outer cells)
+        rnr::core::SurfaceHeightMap tilted = shm;
+        for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) tilted.grid_z[static_cast<size_t>(j * 4 + i)] = 0.5 * i - 0.3 * j;
+        for (double smooth : {0.0, 0.5, 1.0}) {
+            for (double x = 0.0; x <= 300.0; x += 12.5) {
+                for (double y = 0.0; y <= 300.0; y += 12.5) {
+                    assert(std::abs(tilted.getInterpolatedZWithSmoothness(x, y, smooth) - (0.005 * x - 0.003 * y)) < 1e-9);
+                }
+            }
+        }
+
         // 3. Test Controller Apply Height Map workflow with Smoothness
         rnr::core::RnRController controller;
         controller.setSimulatorMode(true);

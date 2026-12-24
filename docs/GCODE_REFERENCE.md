@@ -74,7 +74,7 @@ that program.
 | M2 / M30 | Program end | Spindle and coolant go off when the program ends. Later blocks are ignored, with a warning |
 | M3 / M4 | Spindle or torch on, CW / CCW | M4 gives dynamic power on a laser |
 | M5 | Spindle or torch off | |
-| M6 | Tool change | Uses the T word; behaviour depends on the M6 mode setting |
+| M6 | Tool change | Uses the T word; behaviour depends on the M6 mode setting. Typed in the MDI field it never starts the program |
 | M7 / M8 | Mist / flood coolant on | |
 | M9 | Coolant off | |
 | M48 / M49 | Override enable / disable | Accepted but have no effect |
@@ -89,4 +89,12 @@ doesn't run.
 
 - **Accepted:** F, S and T (T1–T255), plus X, Y, Z, A, I, J, K, R, P and Q.
 - **Parsed but ignored:** N, O, H, D and L, except that G43 uses H.
-- **Rejected:** `#` parameters and `[ ]` expressions.
+- **Rejected:** `#` parameters and `[ ]` expressions, and numbers above 10,000,000 (a damaged file or a lost decimal point;
+  N and O may be larger).
+
+## What a program does not say
+
+- An axis stays where it is until the program names it, at the start and after a change of the work offset (G54–G59). With G91,
+  or an arc, before an axis was given a position, the program counts from where the tool stands. A warning says so.
+- Without G54–G59 the program runs in the active work offset.
+- The first tool is the one in the spindle, until the first M6.

@@ -55,6 +55,8 @@ constexpr auto   kFirstReportTimeout  = std::chrono::milliseconds(2000);
 constexpr auto   kSettleTimeout       = std::chrono::milliseconds(400);
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kFloatingHeadPierceHeightMm = 3.8;
+constexpr double kMaxMdiSeconds = 4.0 * 3600.0;
+constexpr double kMaxProbeTravelMm = 2000.0; // Longer than any axis would search; all of the way is planned at once
 // Spindle speed range without a VFD (the 0-10 V output scales to this), and the speed a resumed job spins up to
 // when no speed was ever programmed
 constexpr uint32_t kDefaultSpindleMaxRpm = 24000;
@@ -64,6 +66,15 @@ inline constexpr const char* kAxisNames[4] = {"X", "Y", "Z", "A"};
 
 inline bool finitePositive(double v) {
     return std::isfinite(v) && v > 0.0;
+}
+
+/// Largest work offset (mm, A in degrees). A larger one is a typing mistake or a damaged file.
+inline constexpr double kMaxWorkOffset = 1e6;
+
+// A number that is not one (nan, inf) becomes `fallback`, one out of any reason the nearest limit
+template <typename T>
+void keepWithin(T& v, double lo, double hi, double fallback) {
+    v = static_cast<T>(std::isfinite(v) ? std::clamp(static_cast<double>(v), lo, hi) : fallback);
 }
 
 // Replace invalid / dangerous values so the motion code can rely on sane numbers
@@ -77,6 +88,17 @@ inline void sanitizeConfig(MachineConfig& c) {
         if (!finitePositive(ax.homing_feed_mm_min))  ax.homing_feed_mm_min = 300.0;
         if (!finitePositive(ax.homing_max_travel_mm)) ax.homing_max_travel_mm = 1500.0;
         if (!std::isfinite(ax.home_pulloff_mm) || ax.home_pulloff_mm < 0.0) ax.home_pulloff_mm = 2.5;
+        // Far beyond any machine: only damaged settings or a damaged Mach3 profile have such numbers
+        ax.steps_per_mm         = std::clamp(ax.steps_per_mm, 1e-3, 1e6);
+        ax.max_velocity_mm_s    = std::clamp(ax.max_velocity_mm_s, 1e-3, 1e4);
+        ax.acceleration_mm_s2   = std::clamp(ax.acceleration_mm_s2, 1e-2, 1e6);
+        ax.deceleration_mm_s2   = std::clamp(ax.deceleration_mm_s2, 1e-2, 1e6);
+        ax.homing_feed_mm_min   = std::clamp(ax.homing_feed_mm_min, 1e-1, 1e6);
+        ax.homing_max_travel_mm = std::min(ax.homing_max_travel_mm, 1e5);
+        ax.home_pulloff_mm      = std::min(ax.home_pulloff_mm, 1e3);
+        if (!std::isfinite(ax.soft_limit_min_mm) || !std::isfinite(ax.soft_limit_max_mm)) ax.soft_limits_enabled = false;
+        keepWithin(ax.soft_limit_min_mm, -1e6, 1e6, 0.0);
+        keepWithin(ax.soft_limit_max_mm, -1e6, 1e6, 0.0);
         if (ax.limit_plus_pin > 12)  ax.limit_plus_pin = 0;
         if (ax.limit_minus_pin > 12) ax.limit_minus_pin = 0;
         if (ax.home_pin > 12)        ax.home_pin = 0;
@@ -101,6 +123,48 @@ inline void sanitizeConfig(MachineConfig& c) {
     c.probe.floating_head_travel_mm = std::isfinite(c.probe.floating_head_travel_mm)
         ? std::clamp(c.probe.floating_head_travel_mm, 0.0, ProbeConfig::kMaxFloatingHeadTravelMm)
         : 0.0;
+    const ProbeConfig pd;
+    keepWithin(c.probe.plate_thickness_mm, -1e3, 1e3, pd.plate_thickness_mm);
+    keepWithin(c.probe.tool_diameter_mm, 0.0, 1e3, pd.tool_diameter_mm);
+    keepWithin(c.probe.fast_feed_mm_min, 0.1, 1e5, pd.fast_feed_mm_min);
+    keepWithin(c.probe.slow_feed_mm_min, 0.1, 1e5, pd.slow_feed_mm_min);
+    keepWithin(c.probe.max_travel_mm, 0.0, kMaxProbeTravelMm, pd.max_travel_mm);
+    keepWithin(c.probe.retract_mm, 0.0, 1e3, pd.retract_mm);
+    keepWithin(c.probe.approx_hole_diam_mm, 0.0, 1e4, pd.approx_hole_diam_mm);
+    keepWithin(c.probe.xy_clearance_mm, 0.0, 1e3, pd.xy_clearance_mm);
+    keepWithin(c.probe.probe_depth_mm, 0.0, 1e3, pd.probe_depth_mm);
+    keepWithin(c.probe.approx_size_x_mm, 0.0, 1e4, pd.approx_size_x_mm);
+    keepWithin(c.probe.approx_size_y_mm, 0.0, 1e4, pd.approx_size_y_mm);
+    keepWithin(c.probe.surface_max_depth_below_zero_mm, 0.0, 1e3, pd.surface_max_depth_below_zero_mm);
+    keepWithin(c.probe.surface_clearance_z_mm, 0.0, 1e3, pd.surface_clearance_z_mm);
+    const ToolChangeConfig td;
+    keepWithin(c.tool_change.safe_z_mm, -1e4, 1e4, td.safe_z_mm);
+    keepWithin(c.tool_change.park_x_mm, -1e6, 1e6, td.park_x_mm);
+    keepWithin(c.tool_change.park_y_mm, -1e6, 1e6, td.park_y_mm);
+    keepWithin(c.tool_change.atc_dwell_seconds, 0.0, 600.0, td.atc_dwell_seconds);
+    const ThcConfig hd;
+    keepWithin(c.thc.adjust_speed_mm_s, 0.0, 1e3, hd.adjust_speed_mm_s);
+    keepWithin(c.thc.min_xy_feed_pct, 0.0, 100.0, hd.min_xy_feed_pct);
+    keepWithin(c.thc.delay_after_pierce_s, 0.0, 600.0, hd.delay_after_pierce_s);
+    keepWithin(c.thc.z_min_mm, -1e4, 1e4, hd.z_min_mm);
+    keepWithin(c.thc.z_max_mm, -1e4, 1e4, hd.z_max_mm);
+    const LaserConfig ld;
+    keepWithin(c.laser.pwm_frequency_khz, 0.01, 100.0, ld.pwm_frequency_khz);
+    keepWithin(c.laser.min_duty_pct, 0.0, 100.0, ld.min_duty_pct);
+    keepWithin(c.laser.max_duty_pct, 0.0, 100.0, ld.max_duty_pct);
+    keepWithin(c.laser.corner_power_floor_pct, 0.0, 100.0, ld.corner_power_floor_pct);
+    keepWithin(c.laser.air_preflow_s, 0.0, 600.0, ld.air_preflow_s);
+    keepWithin(c.laser.air_postflow_s, 0.0, 600.0, ld.air_postflow_s);
+    keepWithin(c.laser.framing_power_pct, 0.0, 100.0, ld.framing_power_pct);
+    keepWithin(c.laser.framing_speed_mm_min, 1.0, 1e6, ld.framing_speed_mm_min);
+    keepWithin(c.laser.pulse_duration_ms, 0.0, 1e4, ld.pulse_duration_ms);
+    keepWithin(c.laser.pulse_power_pct, 0.0, 100.0, ld.pulse_power_pct);
+    keepWithin(c.laser.red_dot_offset_x_mm, -1e4, 1e4, 0.0);
+    keepWithin(c.laser.red_dot_offset_y_mm, -1e4, 1e4, 0.0);
+    keepWithin(c.spindle_pwm_ratio, 0.0, 100.0, 1.0);
+    for (auto& offset : c.workspace_offsets_mm) {
+        for (double& v : offset) keepWithin(v, -kMaxWorkOffset, kMaxWorkOffset, 0.0);
+    }
     c.spindle_ramp_up_s   = std::clamp(std::isfinite(c.spindle_ramp_up_s) ? c.spindle_ramp_up_s : 0.0, 0.0, 30.0);
     c.spindle_ramp_down_s = std::clamp(std::isfinite(c.spindle_ramp_down_s) ? c.spindle_ramp_down_s : 0.0, 0.0, 30.0);
     if (!c.is_mill) {
@@ -111,7 +175,7 @@ inline void sanitizeConfig(MachineConfig& c) {
     }
     if (c.vfd.max_rpm == 0) c.vfd.max_rpm = 24000;
     if (c.vfd.min_rpm > c.vfd.max_rpm) c.vfd.min_rpm = c.vfd.max_rpm;
-    if (!(c.vfd.max_freq_hz > 0.0f)) c.vfd.max_freq_hz = 400.0f;
+    if (!finitePositive(c.vfd.max_freq_hz)) c.vfd.max_freq_hz = 400.0f;
     c.vfd.speed_margin_pct    = std::clamp<uint8_t>(c.vfd.speed_margin_pct, 1, 50);
     c.vfd.bad_speed_threshold = std::max<uint8_t>(c.vfd.bad_speed_threshold, 1);
     c.vfd.tracking_threshold  = std::max<uint8_t>(c.vfd.tracking_threshold, 1);

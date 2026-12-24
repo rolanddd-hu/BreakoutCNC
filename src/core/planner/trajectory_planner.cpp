@@ -243,7 +243,7 @@ PlannedSlice StreamingPlanner::makeSliceFromTarget(const std::array<double, 4>& 
     ps.tool_number        = meta.tool_number;
     ps.spindle_rpm        = meta.spindle_rpm;
     ps.spindle_s_set      = meta.spindle_s_set;
-    ps.workspace_index    = meta.workspace_index;
+    ps.workspace_index    = TrajectoryPlanner::workspaceFor(meta, frame_);
     ps.target_pos_mm      = target;
     ps.from_program       = isProgramSegment(&meta);
     ps.tlo_tool           = meta.tlo_tool;
@@ -335,7 +335,7 @@ void StreamingPlanner::emitNonMotion(const core::ToolpathSegment& seg, std::dequ
         ps.tool_number        = seg.tool_number;
         ps.spindle_rpm        = seg.spindle_rpm;
         ps.spindle_s_set      = seg.spindle_s_set;
-        ps.workspace_index    = seg.workspace_index;
+        ps.workspace_index    = TrajectoryPlanner::workspaceFor(seg, frame_);
         ps.from_program       = isProgramSegment(&seg);
         ps.tlo_tool           = seg.tlo_tool;
         ps.tlo_mm             = TrajectoryPlanner::toolLengthFor(seg, frame_);
@@ -347,13 +347,13 @@ void StreamingPlanner::emitNonMotion(const core::ToolpathSegment& seg, std::dequ
             return;
         }
         out_mask = 0; // Spindle off for any tool change
-        if (cfg_.tool_change.mode == core::ToolChangeMode::ManualPrompt) {
+        if (!cfg_.toolChangeIsDwell()) { // The operator or the M6 script changes the tool
             PlannedSlice ps = marker(1.0f);
             ps.is_tool_change   = true;
             out.push_back(std::move(ps));
             ++count;
-        } else if (cfg_.tool_change.mode == core::ToolChangeMode::AutoAtc) {
-            // Auto Toolchanger sequence: dwell for ATC swap duration then auto-continue
+        } else {
+            // Auto toolchanger without the M6 script: wait for the change, then go on
             const double swap_sec = std::max(0.2, cfg_.tool_change.atc_dwell_seconds);
             const int num_slices = std::max(1, static_cast<int>(std::ceil(swap_sec / dt)));
             for (int i = 1; i <= num_slices; ++i) {
@@ -495,7 +495,7 @@ size_t StreamingPlanner::plan(std::deque<PlannedSlice>& out, size_t max_slices) 
             ps.gcode_line         = seg.gcode_line;
             ps.target_pos_mm      = pos_;
             ps.tool_number        = seg.tool_number;
-            ps.workspace_index    = seg.workspace_index;
+            ps.workspace_index    = TrajectoryPlanner::workspaceFor(seg, frame_);
             ps.from_program       = isProgramSegment(&seg);
             ps.is_touch_off       = true;
             out.push_back(std::move(ps));
@@ -691,19 +691,32 @@ std::array<double, 4> TrajectoryPlanner::transformTarget(const core::ToolpathSeg
     if (!frame.enabled) {
         return t;
     }
-    const uint8_t pw = std::min<uint8_t>(frame.plan_workspace, 5);
-    const uint8_t sw = std::min<uint8_t>(seg.workspace_index, 5);
+    const auto& plan = frame.workspace_offsets[std::min<uint8_t>(frame.plan_workspace, 5)];
+    auto inWorkspace = [&](uint8_t index, size_t a, double mm) {
+        return mm + frame.workspace_offsets[workspaceFor(index, frame)][a] + (a == 2 ? toolLengthFor(seg, frame) : 0.0);
+    };
+    // The machine coordinate of a value that counts from `from` (ToolpathSegment::axisFrame)
+    auto toMachine = [&](uint8_t from, size_t a, double mm) {
+        if (from == core::kAxisInProgram) return inWorkspace(seg.workspace_index, a, mm);
+        if (from == core::kAxisFromMachine) return mm + frame.parse_offset_mm[a];
+        if (from == core::kAxisFromStart) {
+            return frame.start_known ? frame.start_machine_mm[a] + mm : inWorkspace(core::kActiveWorkspace, a, mm);
+        }
+        return inWorkspace(static_cast<uint8_t>(from - core::kAxisInWorkspace), a, mm);
+    };
     const core::MachineTarget* mt = machineTargetFor(seg, frame);
     const uint8_t machine_axes = mt ? mt->axes_mask : 0;
     for (size_t a = 0; a < 4; ++a) {
         if ((machine_axes >> a) & 1U) {
             // Machine coordinates (G53 / G28) address the spindle: no tool length offset
-            t[a] = mt->mm[a] - frame.workspace_offsets[pw][a];
+            t[a] = (a == 2 && mt->z_frame != core::kAxisInProgram) ? toMachine(mt->z_frame, a, mt->mm[a]) : mt->mm[a];
+            if (a != 2) continue;
+            for (const auto& fl : mt->z_floors) t[a] = std::max(t[a], toMachine(fl.frame, a, fl.mm));
         } else {
-            t[a] = seg.end_xyza_mm[a] + frame.workspace_offsets[sw][a] - frame.workspace_offsets[pw][a];
-            if (a == 2) t[a] += toolLengthFor(seg, frame);
+            t[a] = toMachine(seg.axisFrame(a), a, seg.end_xyza_mm[a]);
         }
     }
+    for (size_t a = 0; a < 4; ++a) t[a] -= plan[a];
     return t;
 }
 
@@ -780,6 +793,16 @@ std::deque<PlannedSlice> TrajectoryPlanner::sliceLinearMove(
     return sliceProgram(vec, plain, 100.0f, 0.0f, false, slice_dt_sec);
 }
 
+double TrajectoryPlanner::pathLength(const std::array<double, 4>& a, const std::array<double, 4>& b) noexcept {
+    return std::hypot(std::hypot(b[0] - a[0], b[1] - a[1]), std::hypot(b[2] - a[2], b[3] - a[3]));
+}
+
+size_t TrajectoryPlanner::slicesToStop(double v_mm_s, const core::MachineConfig& cfg, double slice_dt_sec) noexcept {
+    double decel = 1e9;
+    for (const auto& ax : cfg.axes) decel = std::min(decel, std::max(1.0, ax.deceleration_mm_s2));
+    return static_cast<size_t>(std::ceil(std::max(0.0, v_mm_s) / (decel * slice_dt_sec))) + 4;
+}
+
 void TrajectoryPlanner::planFeedHoldDeceleration(
     std::deque<PlannedSlice>& queue,
     const std::array<double, 4>& from_pos,
@@ -787,87 +810,75 @@ void TrajectoryPlanner::planFeedHoldDeceleration(
     const core::MachineConfig& cfg,
     double slice_dt_sec)
 {
-    // Path made of the queued slice targets, up to the first non-motion marker
-    std::vector<size_t> path_idx;
-    for (size_t i = 0; i < queue.size(); ++i) {
-        const auto& q = queue[i];
-        if (q.is_dwell || q.is_tool_change || q.is_program_stop || q.is_touch_off) break;
-        path_idx.push_back(i);
-    }
-
-    double decel = 1e9;
-    for (size_t a = 0; a < 3; ++a) {
-        decel = std::min(decel, std::max(1.0, cfg.axes[a].deceleration_mm_s2));
-    }
-
-    std::deque<PlannedSlice> result;
-    if (v0_mm_s <= 1e-6 || path_idx.empty()) {
+    // Path made of the queued slices, up to the first non-motion marker
+    size_t n = 0;
+    while (n < queue.size() && !queue[n].is_dwell && !queue[n].is_tool_change && !queue[n].is_program_stop && !queue[n].is_touch_off) ++n;
+    if (v0_mm_s <= 1e-6 || n == 0) {
         queue.clear();
         return;
     }
 
-    // Cumulative path length at each queued target
-    std::vector<double> cum(path_idx.size(), 0.0);
-    std::array<double, 4> prev = from_pos;
-    double total = 0.0;
-    for (size_t k = 0; k < path_idx.size(); ++k) {
-        const auto& p = queue[path_idx[k]].target_pos_mm;
-        double d2 = 0.0;
-        for (size_t a = 0; a < 3; ++a) d2 += (p[a] - prev[a]) * (p[a] - prev[a]);
-        total += std::sqrt(d2);
-        cum[k] = total;
-        prev = p;
-    }
+    // The plan: cum[k] is the way made after k slices (A in degrees counts as well, as in the planner)
+    std::vector<double> cum(n + 1, 0.0);
+    auto pointBefore = [&](size_t k) -> const std::array<double, 4>& { return k == 0 ? from_pos : queue[k - 1].target_pos_mm; };
+    for (size_t k = 0; k < n; ++k) cum[k + 1] = cum[k] + pathLength(pointBefore(k), queue[k].target_pos_mm);
 
-    const double s_stop = (v0_mm_s * v0_mm_s) / (2.0 * decel);
-    if (s_stop >= total) {
-        // The queued motion already comes to rest before the stop distance: keep it as-is
-        std::deque<PlannedSlice> keep;
-        for (size_t k = 0; k < path_idx.size(); ++k) {
-            auto ps = queue[path_idx[k]];
-            ps.is_hold_decel = true;
-            keep.push_back(std::move(ps));
-        }
-        queue.swap(keep);
-        return;
-    }
+    double decel_xyz = 1e9;
+    for (size_t a = 0; a < 3; ++a) decel_xyz = std::min(decel_xyz, std::max(1.0, cfg.axes[a].deceleration_mm_s2));
+    auto decelIn = [&](size_t k) {
+        const double len = cum[k + 1] - cum[k];
+        const double da  = std::abs(queue[k].target_pos_mm[3] - pointBefore(k)[3]);
+        if (da < 1e-9 || len < 1e-9 || cfg.gantryMasterAxis() >= 0) return decel_xyz;
+        return std::min(decel_xyz, std::max(1.0, cfg.axes[3].deceleration_mm_s2) * len / da);
+    };
 
     std::array<int32_t, 4> accum{};
     for (size_t a = 0; a < 4; ++a) {
         accum[a] = static_cast<int32_t>(std::llround(from_pos[a] * cfg.axes[a].steps_per_mm));
     }
 
-    auto pointAt = [&](double s, size_t& seg_k, double& frac) {
-        size_t k = 0;
-        while (k + 1 < cum.size() && cum[k] < s) ++k;
-        const double s0 = (k == 0) ? 0.0 : cum[k - 1];
-        const double len = cum[k] - s0;
-        frac = (len > 1e-12) ? std::clamp((s - s0) / len, 0.0, 1.0) : 1.0;
-        seg_k = k;
-        const auto& a_pos = (k == 0) ? from_pos : queue[path_idx[k - 1]].target_pos_mm;
-        const auto& b_pos = queue[path_idx[k]].target_pos_mm;
-        std::array<double, 4> p{};
-        for (size_t a = 0; a < 4; ++a) p[a] = a_pos[a] + (b_pos[a] - a_pos[a]) * frac;
-        return p;
-    };
-
-    double t = slice_dt_sec;
+    // Slow down from v0, and never go faster than the plan: it is slower in a corner, in an arc or in the cut after a rapid.
+    // `at` is the place in the plan, in slices
+    std::deque<PlannedSlice> result;
+    double at = 0.0, v = v0_mm_s;
     bool done = false;
-    while (!done) {
-        double v = v0_mm_s - decel * t;
-        double s = v0_mm_s * t - 0.5 * decel * t * t;
-        if (v <= 0.0 || s >= s_stop) {
-            s = s_stop;
-            done = true;
+    while (!done && at < static_cast<double>(n) - 1e-9) {
+        const size_t k0   = std::min(n - 1, static_cast<size_t>(at + 1e-9));
+        const double s0   = cum[k0] + (cum[k0 + 1] - cum[k0]) * std::clamp(at - static_cast<double>(k0), 0.0, 1.0);
+        const double dv   = decelIn(k0) * slice_dt_sec;
+        const bool   last = v <= dv;
+        const double slow = last ? v * v / (2.0 * decelIn(k0)) : (v - 0.5 * dv) * slice_dt_sec;
+
+        const double next = std::min(at + 1.0, static_cast<double>(n));
+        const size_t kn   = std::min(n - 1, static_cast<size_t>(next + 1e-9));
+        const double plan = cum[kn] + (cum[kn + 1] - cum[kn]) * std::clamp(next - static_cast<double>(kn), 0.0, 1.0) - s0;
+        if (plan <= slow) {
+            at = next;
+            if (plan < 1e-6) break; // The plan rests here
+            v = std::min(v - dv, plan / slice_dt_sec);
+        } else {
+            size_t k = k0;
+            while (k + 1 < n && cum[k + 1] < s0 + slow) ++k;
+            const double len = cum[k + 1] - cum[k];
+            at = static_cast<double>(k) + (len > 1e-12 ? std::clamp((s0 + slow - cum[k]) / len, 0.0, 1.0) : 1.0);
+            v -= dv;
         }
-        size_t k = 0;
-        double frac = 0.0;
-        const auto p = pointAt(s, k, frac);
-        PlannedSlice ps = queue[path_idx[k]];
+        done = last;
+
+        const size_t k    = std::min(n - 1, static_cast<size_t>(std::max(0.0, std::ceil(at - 1e-9) - 1.0)));
+        const double frac = std::clamp(at - static_cast<double>(k), 0.0, 1.0);
+        PlannedSlice ps = queue[k];
         ps.is_hold_decel = true;
-        ps.target_pos_mm = p;
+        // A slice that goes round a corner counts to the segment after it: a stop inside of it can be before the corner
+        ps.segment_from = queue[k].segment_index;
+        if (frac < 1.0 - 1e-9) {
+            ps.segment_from = k > 0 ? queue[k - 1].segment_index : SIZE_MAX;
+            if (k > 0) ps.from_program = ps.from_program && queue[k - 1].from_program;
+        }
+        const auto& a_pos = pointBefore(k);
         for (size_t a = 0; a < 4; ++a) {
-            const int32_t steps = static_cast<int32_t>(std::llround(p[a] * cfg.axes[a].steps_per_mm));
+            ps.target_pos_mm[a] = a_pos[a] + (queue[k].target_pos_mm[a] - a_pos[a]) * frac;
+            const int32_t steps = static_cast<int32_t>(std::llround(ps.target_pos_mm[a] * cfg.axes[a].steps_per_mm));
             ps.slice.delta_steps[a] = steps - accum[a];
             accum[a] = steps;
         }
@@ -875,7 +886,6 @@ void TrajectoryPlanner::planFeedHoldDeceleration(
             ps.slice.delta_steps[3] = ps.slice.delta_steps[master];
         }
         result.push_back(std::move(ps));
-        t += slice_dt_sec;
     }
     queue.swap(result);
 }
@@ -895,9 +905,11 @@ std::vector<core::ToolpathSegment> TrajectoryPlanner::warpToolpathWithHeightMap(
 
     for (const auto& seg : original_segments) {
         if (seg.type == core::SegmentType::ToolChange || seg.type == core::SegmentType::Dwell ||
-            seg.type == core::SegmentType::ProgramStop || seg.hasMachineTarget())
+            seg.type == core::SegmentType::ProgramStop || seg.hasMachineTarget() ||
+            seg.axisFrame(2) == core::kAxisFromStart || seg.axisFrame(2) == core::kAxisFromMachine)
         {
-            // Non-motion and machine-coordinate (G53/G28) moves are never warped
+            // Non-motion and machine-coordinate (G53/G28) moves are never warped, nor is a height that does not count
+            // from the workpiece
             core::ToolpathSegment copy = seg;
             copy.segment_index = out.size();
             out.push_back(copy);

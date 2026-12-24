@@ -29,6 +29,8 @@ image: program_mdi.png
 ## Good to know
 
 - A command that is refused stays in the field, with the reason next to it, so that you can correct it.
+- A tool change (`T2 M6`) never starts the program. Type it on its own: moves on the same line are not made. While a program waits at its own tool change, a second one is refused.
+- A move that would take more than 4 hours is refused. Usually a decimal point is missing.
 - G92 changes the active work offset for good here. In a program it only counts for that program.
 
 warning: The command is executed immediately. Look at the numbers once more before you press `Enter`.

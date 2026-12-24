@@ -65,7 +65,11 @@ bool MachineController::beginProbeMoveLocked(core::Axis axis, double signed_trav
                                          const double* sim_contact_work)
 {
     const size_t idx = static_cast<size_t>(axis);
-    if (idx >= 4 || std::abs(signed_travel_mm) < 1e-6) return false;
+    if (idx >= 4 || !std::isfinite(feed_mm_min) || !(std::abs(signed_travel_mm) >= 1e-6)) return false;
+    if (std::abs(signed_travel_mm) > kMaxProbeTravelMm) {
+        telemetry_.active_fault_message = "Probing rejected: the search distance is too long";
+        return false;
+    }
     if (probeInputMissingLocked()) {
         telemetry_.active_fault_message = "Probing rejected: no probe input is configured";
         return false;
@@ -211,7 +215,7 @@ void MachineController::beginPierceTouchOffLocked(size_t segment, double machine
     telemetry_.active_gcode_line_index   = seg.gcode_line;
     telemetry_.segment_progress_0_to_1   = 0.0f;
 
-    const size_t ws = std::min<size_t>(seg.workspace_index, 5);
+    const size_t ws = planner::TrajectoryPlanner::workspaceOfZ(seg, job_frame_);
     const double frame_z = telemetry_.workspace_offsets_mm[ws][2] + planner::TrajectoryPlanner::toolLengthFor(seg, job_frame_);
     touch_off_ = {};
     touch_off_.segment       = segment;
@@ -279,9 +283,11 @@ void MachineController::finishPierceTouchOffLocked(bool hit, double contact_mach
 
     // Work Z 0 = the sheet surface here, in the work coordinate system the program cuts in
     const auto& seg = program_->segments[touch_off_.segment];
-    const size_t ws = std::min<size_t>(seg.workspace_index, 5);
+    const size_t ws = planner::TrajectoryPlanner::workspaceOfZ(seg, job_frame_);
     const double tlo = planner::TrajectoryPlanner::toolLengthFor(seg, job_frame_);
     const double wcs_z = contact_machine_z + config_.probe.floating_head_travel_mm - tlo;
+    // A height the program counts from its start moves with the sheet as well
+    job_start_.machine_mm[2] += wcs_z - telemetry_.workspace_offsets_mm[ws][2];
     telemetry_.workspace_offsets_mm[ws][2] = wcs_z;
     config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
     bumpWorkspaceRevisionLocked();
@@ -291,7 +297,7 @@ void MachineController::finishPierceTouchOffLocked(bool hit, double contact_mach
                                telemetry_.workspace_offsets_mm[std::min<size_t>(telemetry_.active_workspace, 5)][2];
 
     // The sheet may be lower than expected: the rest of the program must still fit the soft limits
-    if (!validateProgramForRunLocked(touch_off_.segment)) {
+    if (!validateProgramForRunLocked(touch_off_.segment, job_start_)) {
         failPierceTouchOffLocked(telemetry_.active_fault_message);
         return;
     }
@@ -517,11 +523,17 @@ void MachineController::startSurfaceProbing(double min_x, double max_x, double m
         for (size_t pt_idx = 0; ok && pt_idx < grid.size(); ++pt_idx) {
             const auto& pt = grid[pt_idx];
 
-            // Move XY to probe point at safe clearance
+            // Move XY to the probe point. From a height above the clearance (the first point) it goes across first, then
+            // down: a slanted way led through whatever stands between, clamps for example
             ok = issue([&]() {
                 std::array<double, 4> xy = telemetry_.work_pos_mm;
-                xy[0] = pt.x; xy[1] = pt.y; xy[2] = safe_clearance;
+                xy[0] = pt.x; xy[1] = pt.y; xy[2] = std::max(xy[2], safe_clearance);
                 return queueLinearMoveLocked(xy, xy_feed, ControllerState::Jogging);
+            }) && waitDone() && issue([&]() {
+                std::array<double, 4> down = telemetry_.work_pos_mm;
+                if (down[2] <= safe_clearance + 1e-3) return true;
+                down[2] = safe_clearance;
+                return queueLinearMoveLocked(down, z_feed, ControllerState::Jogging);
             }) && waitDone();
             if (!ok) break;
 
@@ -589,8 +601,10 @@ void MachineController::startSurfaceProbing(double min_x, double max_x, double m
 void MachineController::cancelSurfaceProbing() {
     surface_probing_cancel_requested_.store(true);
     std::lock_guard<std::mutex> lock(mutex_);
+    keep_tool_change_ = telemetry_.pending_tool_number > 0;
     if (telemetry_.surface_probing_active &&
-        (telemetry_.state == ControllerState::Probing || telemetry_.state == ControllerState::Jogging))
+        (telemetry_.state == ControllerState::Probing || telemetry_.state == ControllerState::Jogging) &&
+        !motionLocked().controlledStop()) // It keeps the position; the state follows once the axes rest
     {
         motionLocked().stopForEvent();
         active_probe_mode_ = ProbeMode::None;
@@ -601,23 +615,22 @@ void MachineController::cancelSurfaceProbing() {
 }
 
 void MachineController::applySurfaceHeightMap(const SurfaceHeightMap& map) {
+    std::unique_lock<std::mutex> lock(mutex_);
     std::shared_ptr<const gcode::ParseResult> base;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_ptr<const gcode::ParseResult> warped;
+    for (;;) {
         if (jobActiveLocked(true)) {
-            telemetry_.active_fault_message = "Height map cannot be changed while a job is active";
+            telemetry_.active_fault_message = "Height map cannot be changed while the machine moves or a job is active";
             return;
         }
+        if (base == unwarped_program_) break; // Not at first, and not when another program was loaded meanwhile
         base = unwarped_program_;
-    }
-
-    // Warping can be slow on large programs: do it without holding the controller lock
-    std::shared_ptr<const gcode::ParseResult> warped;
-    if (map.is_valid && !base->segments.empty()) warped = warpProgram(*base, map);
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (unwarped_program_ != base || motionActiveLocked()) {
-        return; // Program reloaded or motion started meanwhile
+        warped.reset();
+        if (!map.is_valid || base->segments.empty()) break;
+        // Warping can be slow on large programs: do it without holding the controller lock
+        lock.unlock();
+        warped = warpProgram(*base, map);
+        lock.lock();
     }
     surface_height_map_ = map;
     telemetry_.surface_height_map = std::make_shared<const SurfaceHeightMap>(map);
@@ -632,7 +645,7 @@ void MachineController::applySurfaceHeightMap(const SurfaceHeightMap& map) {
 void MachineController::clearSurfaceHeightMap() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (jobActiveLocked(true)) {
-        telemetry_.active_fault_message = "Height map cannot be changed while a job is active";
+        telemetry_.active_fault_message = "Height map cannot be changed while the machine moves or a job is active";
         return;
     }
     setProgramLocked(unwarped_program_);

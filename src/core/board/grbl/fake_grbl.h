@@ -15,6 +15,7 @@
 // - A new spindle speed stops the motion first, except on a feed move in laser mode ($32 = 1).
 // - A held board reads no lines. GRBL 1.1 refuses lines of more than 79 characters.
 #include "core/transport/byte_stream.h"
+#include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -69,6 +71,8 @@ public:
     double probe_contact_z = NAN;      // Machine Z where a downward probe touches (NaN = never)
     // A round hole in machine X / Y: the probe touches its wall at this radius from the centre (NaN = no hole)
     double probe_hole_x = NAN, probe_hole_y = NAN, probe_hole_radius = NAN;
+    std::function<bool(const std::array<double, 4>&)> solid; // Set before connecting: any other shape, the tip touches it here
+    std::atomic<int> crashes{0};       // Drove into it in a move that is not a probe move
     std::string reject_substring;      // A line containing this is answered with reject_code
     int    reject_code = 20;
     bool   silent = false;             // Stop answering entirely
@@ -668,7 +672,7 @@ private:
         if (std::isnan(probe_hole_radius)) return false;
         return std::hypot(pos[0] - probe_hole_x, pos[1] - probe_hole_y) >= probe_hole_radius - 1e-9;
     }
-    bool probeTouching() const { return probe_touch_ || probeTouchingZ() || probeTouchingWall(); }
+    bool probeTouching() const { return probe_touch_ || probeTouchingZ() || probeTouchingWall() || (solid && solid(pos)); }
 
     // Simulated time
     void advance() {
@@ -808,10 +812,12 @@ private:
                 len += d[a] * d[a];
             }
             len = std::sqrt(len);
-            const double step = b.probe ? std::min(speed * dt, 0.01) : speed * dt;
+            const double step = b.probe ? std::min(speed * dt, 0.01) : solid ? std::min(speed * dt, 0.1) : speed * dt;
             const bool ends = len <= step;
+            const bool was_inside = solid && solid(pos);
             for (size_t a = 0; a < 4; ++a) pos[a] = ends ? b.target[a] : pos[a] + d[a] / len * step;
             max_x = std::max(max_x, pos[0]);
+            if (solid && !b.probe && !was_inside && solid(pos)) ++crashes;
             dt -= (ends ? len : step) / speed;
             if (b.probe && probeTouching()) {
                 if (probeTouchingZ()) pos[2] = probe_contact_z;

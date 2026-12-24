@@ -71,8 +71,14 @@ void GCodeProgramPanel::render(
     }
 
     // Top Control Row: STOP/REWIND | FEED HOLD | Set Next Line | Program Info
-    const float btn_w = 110.0f;
-    const float btn_h = 34.0f;
+    // A narrow panel gets a second row for "Go to line" and the program info
+    const float btn_h       = 34.0f;
+    const float top_sp      = ImGui::GetStyle().ItemSpacing.x;
+    const float top_avail   = ImGui::GetContentRegionAvail().x;
+    const bool  two_rows    = top_avail < 3.0f * (110.0f + top_sp) + 100.0f + top_sp + 60.0f;
+    const float btn_w       = two_rows ? std::clamp((top_avail - 2.0f * top_sp) / 3.0f, 60.0f, 110.0f) : 110.0f;
+    top_rows_h_ = two_rows ? btn_h + ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeight() : btn_h;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(two_rows ? 1.0f : ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y));
 
     // STOP / REWIND
     ImGui::PushStyleColor(ImGuiCol_Button,        theme::pal().btn_danger);
@@ -90,7 +96,7 @@ void GCodeProgramPanel::render(
                                   telemetry.state == core::ControllerState::ToolChangeHold ||
                                   telemetry.state == core::ControllerState::Probing);
         if (in_progress) {
-            ImGui::SetTooltip("Stop milling immediately (stays on last active G-Code line).");
+            ImGui::SetTooltip("Stop at once (the program stays on its last active line).");
         } else {
             ImGui::SetTooltip("Rewind program back to line 1 (sets line 1 as next line).");
         }
@@ -127,9 +133,13 @@ void GCodeProgramPanel::render(
         ImGui::SetTooltip("Set selected G-Code line as the next line to execute on Cycle Start");
     }
 
+    ImGui::PopStyleVar();
+
     // Go to line: selects the line and shows it, the program position does not change
-    ImGui::SameLine();
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (btn_h - ImGui::GetFrameHeight()) * 0.5f);
+    if (!two_rows) {
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (btn_h - ImGui::GetFrameHeight()) * 0.5f);
+    }
     ImGui::BeginDisabled(is_running || gcode_lines.empty());
     ImGui::SetNextItemWidth(100.0f);
     if (ImGui::InputTextWithHint("##GoToLine", "Go to line", go_to_buf_, sizeof(go_to_buf_),
@@ -180,12 +190,19 @@ void GCodeProgramPanel::render(
     // Prominent Manual Tool Change (M6) Prompt Banner when waiting for operator tool change
     if (is_tool_change) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::pal().surface_warn);
-        ImGui::BeginChild("##ManualToolChangeBanner", ImVec2(0.0f, 50.0f), true, ImGuiWindowFlags_NoScrollbar);
-        
-        const float btn_w = 220.0f;
+        ImGui::BeginChild("##ManualToolChangeBanner", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                          ImGuiWindowFlags_NoScrollbar);
+
+        // The button is next to the text, in a narrow panel below it
         const float avail_w = ImGui::GetContentRegionAvail().x;
-        const float text_w = std::max(120.0f, avail_w - btn_w - 14.0f);
+        const bool  button_below = avail_w < 220.0f + 14.0f + 300.0f;
+        const float btn_w = button_below ? avail_w : 220.0f;
+        const float text_w = button_below ? avail_w : avail_w - btn_w - 14.0f;
         const bool script_active = (telemetry.script_running || telemetry.has_script_prompt);
+        // A typed tool change (MDI) has no job to resume: the button only confirms the tool
+        const bool typed = telemetry.pending_tool_typed;
+        const char* next_step = typed ? "Change the tool, then press the button. The program does not start."
+                                      : "Remove probe plate from workpiece, then press Cycle Start to begin milling.";
 
         ImGui::BeginGroup();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + text_w);
@@ -203,18 +220,18 @@ void GCodeProgramPanel::render(
                 "MANUAL TOOL CHANGE (M6): Insert Tool T%d (%s)",
                 telemetry.pending_tool_number,
                 telemetry.pending_tool_description.c_str());
-            ImGui::TextDisabled("Remove probe plate from workpiece, then press Cycle Start to begin milling.");
+            ImGui::TextDisabled("%s", next_step);
         } else {
             ImGui::TextColored(
                 theme::pal().text_warn,
                 "MANUAL TOOL CHANGE (M6): Insert Tool T%d",
                 telemetry.pending_tool_number);
-            ImGui::TextDisabled("Remove probe plate from workpiece, then press Cycle Start to begin milling.");
+            ImGui::TextDisabled("%s", next_step);
         }
         ImGui::PopTextWrapPos();
         ImGui::EndGroup();
 
-        ImGui::SameLine(avail_w - btn_w);
+        if (!button_below) ImGui::SameLine(avail_w - btn_w);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
         if (script_active) {
             ImGui::BeginDisabled();
@@ -225,7 +242,8 @@ void GCodeProgramPanel::render(
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::pal().btn_ok_hov);
             ImGui::PushStyleColor(ImGuiCol_Text, theme::contrastText(theme::pal().btn_ok));
             char resume_lbl[64];
-            std::snprintf(resume_lbl, sizeof(resume_lbl), "TOOL T%d READY -> RESUME", telemetry.pending_tool_number);
+            std::snprintf(resume_lbl, sizeof(resume_lbl), typed ? "TOOL T%d READY" : "TOOL T%d READY -> RESUME",
+                          telemetry.pending_tool_number);
             if (ImGui::Button(resume_lbl, ImVec2(btn_w, 32.0f))) {
                 triggerCycleStart(controller, telemetry);
             }
@@ -233,6 +251,7 @@ void GCodeProgramPanel::render(
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
+        tool_banner_h_ = ImGui::GetItemRectSize().y;
     }
 
     // Program check: errors and Cycle Start problems stop the run, warnings are informational
@@ -458,10 +477,13 @@ void GCodeProgramPanel::render(
     const char* edit_lbl = compact ? "Edit" : "Edit File";
     const char* mdi_lbl  = compact ? "MDI:" : "MDI G-Code:";
     const char* send_lbl = compact ? "Send" : "Send MDI";
-    const float fixed_w = btnW(load_lbl) + btnW(edit_lbl) + ImGui::CalcTextSize(mdi_lbl).x + btnW(send_lbl) + sp * 4.0f;
+    const float buttons_w = btnW(load_lbl) + btnW(edit_lbl) + btnW(send_lbl) + sp * 3.0f;
+    const float label_w = ImGui::CalcTextSize(mdi_lbl).x + sp;
+    const bool  show_mdi_label = row_w - buttons_w - label_w >= 80.0f; // Otherwise "MDI" is the hint in the input
+    const float fixed_w = buttons_w + (show_mdi_label ? label_w : 0.0f);
     const float status_w = ImGui::CalcTextSize(last_txt.c_str()).x;
     const bool  show_status = row_w - fixed_w - sp - status_w >= 200.0f; // The status only where the input stays usable
-    const float mdi_input_w = std::clamp(row_w - fixed_w - (show_status ? sp + status_w : 0.0f), 80.0f, 420.0f);
+    const float mdi_input_w = std::clamp(row_w - fixed_w - (show_status ? sp + status_w : 0.0f), 50.0f, 420.0f);
 
     if (ImGui::Button(load_lbl, ImVec2(btnW(load_lbl), row_h))) {
         if (on_load_file_clicked) {
@@ -496,10 +518,11 @@ void GCodeProgramPanel::render(
 
     ImGui::SameLine();
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ImGui::GetFrameHeight()) * 0.5f);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(theme::pal().text_info, "%s", mdi_lbl);
-
-    ImGui::SameLine();
+    if (show_mdi_label) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(theme::pal().text_info, "%s", mdi_lbl);
+        ImGui::SameLine();
+    }
     ImGui::BeginDisabled(is_estop);
     ImGui::SetNextItemWidth(mdi_input_w);
     // Enter opens the field when nothing else uses the keyboard. Enter in the field sends the command and leaves the
@@ -521,7 +544,7 @@ void GCodeProgramPanel::render(
     io.ConfigInputTextEnterKeepActive = mdi_enter_held_;
     bool send_mdi = ImGui::InputTextWithHint(
         "##MdiInput",
-        "Enter manual G-Code",
+        show_mdi_label ? "Enter manual G-Code" : "MDI",
         mdi_input_buf_,
         sizeof(mdi_input_buf_),
         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
@@ -868,7 +891,7 @@ void GCodeProgramPanel::renderCycleControlGrid(
                                   telemetry.state == core::ControllerState::ToolChangeHold ||
                                   telemetry.state == core::ControllerState::Probing);
         if (in_progress) {
-            ImGui::SetTooltip("Stop milling immediately (stays on last active G-Code line).");
+            ImGui::SetTooltip("Stop at once (the program stays on its last active line).");
         } else {
             ImGui::SetTooltip("Rewind program back to line 1 (sets line 1 as next line).");
         }
@@ -1072,8 +1095,8 @@ float GCodeProgramPanel::calculateDesiredHeight(float max_available_h, bool is_t
     constexpr float kRowHeight = 22.0f;
     const float pad_y = ImGui::GetStyle().WindowPadding.y * 2.0f;
     const float spacing_y = ImGui::GetStyle().ItemSpacing.y;
-    const float top_row_h = 34.0f;
-    const float tool_change_h = is_tool_change ? (50.0f + spacing_y) : 0.0f;
+    const float top_row_h = top_rows_h_;
+    const float tool_change_h = is_tool_change ? (tool_banner_h_ + spacing_y) : 0.0f; // Height of the last frame
     const float mdi_needed_h = spacing_y + 6.0f + std::max(28.0f, ImGui::GetFrameHeight());
     // The program check card (height of the last frame) sits above the listing and must not take its rows
     const float non_scroll_h = pad_y + top_row_h + spacing_y + tool_change_h + diag_card_h_ + mdi_needed_h;
@@ -1145,8 +1168,11 @@ void GCodeProgramPanel::renderProgramDiagnostics(bool is_running) {
     ImGui::PushTextWrapPos(blocks ? 0.0f : content_right - kClearBtn - 8.0f);
     ImGui::TextColored(blocks ? theme::pal().text_danger : theme::pal().text_warn, "%s: %s.", title, counts.c_str());
     if (!is_running) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("Click a message to show its line.");
+        // After the title when it fits there, else below it (wrapped into a few pixels it was one letter per line)
+        const char* hint = "Click a message to show its line.";
+        const float used = ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(hint).x;
+        if (used <= (blocks ? content_right : content_right - kClearBtn - 8.0f) - ImGui::GetStyle().WindowPadding.x) ImGui::SameLine();
+        ImGui::TextDisabled("%s", hint);
     }
     ImGui::PopTextWrapPos();
 

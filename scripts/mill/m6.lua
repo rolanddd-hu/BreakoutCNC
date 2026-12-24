@@ -13,6 +13,8 @@ local tc_cfg = (cnc.get_tool_change_config and cnc.get_tool_change_config()) or 
 local safe_z = (tc_cfg.safe_z and tc_cfg.safe_z > 0.0) and tc_cfg.safe_z or 25.0
 local cur_pos = cnc.get_work_pos()
 local target_safe_z = math.max(safe_z, cur_pos.z)
+-- false: the M6 was typed in the MDI field. The program does not start after this script then.
+local from_program = tc_cfg.from_program ~= false
 
 cnc.log(string.format("=== M6 Tool Change Started: T%d -> T%d ===", old_tool, new_tool))
 
@@ -67,7 +69,7 @@ local prompt_msg = string.format("Insert Tool T%d into spindle chuck.\nAttach to
 local choice = cnc.prompt("Tool Change (M6)", prompt_msg, {"OK", already_probed_label, "Cancel"})
 
 if choice == already_probed_label then
-    cnc.log(string.format("Tool T%d already probed - skipping touch-off and resuming milling cycle.", new_tool))
+    cnc.log(string.format("Tool T%d already probed - skipping touch-off%s.", new_tool, from_program and " and resuming milling cycle" or ""))
     return true
 elseif choice ~= "OK" then
     cnc.estop("Tool change cancelled by operator")
@@ -122,13 +124,13 @@ cnc.log(string.format("Retracting to Safe Z (Z=%.3f mm)...", safe_z))
 cnc.gcode(string.format("G90 G0 Z%.3f", safe_z))
 cnc.wait_idle()
 
--- 7. Prompt operator that tool is ready; clicking Tool Ready starts milling!
-local ready_msg = string.format("Tool T%d probing complete!\nRemove touch probe clip and touch plate from workpiece.\n\nClick 'Tool Ready' to start milling, or Cancel to abort.", new_tool)
+-- 7. Prompt operator that tool is ready; in a program, clicking Tool Ready starts milling!
+local ready_msg = string.format("Tool T%d probing complete!\nRemove touch probe clip and touch plate from workpiece.\n\nClick 'Tool Ready' to %s, or Cancel to abort.", new_tool, from_program and "start milling" or "finish (the program does not start)")
 local ready_choice = cnc.prompt("Tool Ready", ready_msg, {"Tool Ready", "Cancel"})
 if ready_choice ~= "Tool Ready" then
     cnc.estop("Tool change aborted by operator")
     return false
 end
 
-cnc.log(string.format("Tool T%d ready! Starting milling...", new_tool))
+cnc.log(string.format("Tool T%d ready!%s", new_tool, from_program and " Starting milling..." or ""))
 return true

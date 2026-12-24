@@ -307,6 +307,10 @@ void FirmwarePlannedPath::tick(Clock::time_point now) {
                 e.text = "The board hangs in its feed hold and cannot continue: press Stop, home the machine and start again from the current line";
                 emit(e);
             }
+            if (job_held_ && last_status_ > hold_at_) { // The cycle start button on the machine ends a hold as well
+                if (fw_state_ == "Hold" || fw_state_ == "Door") job_hold_seen_ = true;
+                else if (job_hold_seen_ && (fw_state_ == "Run" || fw_state_ == "Idle")) job_held_ = false;
+            }
             pumpJob(now);
             break;
         case Op::JogStep:

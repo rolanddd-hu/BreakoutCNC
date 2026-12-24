@@ -96,6 +96,7 @@ public:
     // ---- Jobs ----
     virtual bool startJob(size_t start_seg, JobStartMode mode) = 0;
     virtual bool resumeHeldJob() = 0;           // Cycle Start in a hold that continues the motion already planned
+    virtual void finishJob() = 0;               // Nothing is left to run after a hold: the program ends (M30)
     virtual void pauseJob() = 0;
     virtual bool controlledStop() = 0;          // true: decelerating / stopping, the stop completes later
     virtual void stopMotion(bool is_estop) = 0; // Cancel everything at once

@@ -52,6 +52,20 @@ std::wstring wideFromUtf8(const std::string& s) {
 }
 #endif
 
+std::filesystem::path pathFromUtf8(const std::string& utf8) {
+#ifdef _WIN32
+    std::wstring w = wideFromUtf8(utf8);
+    if (w.empty() && !utf8.empty()) {
+        const int n = MultiByteToWideChar(CP_ACP, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        w.resize(static_cast<size_t>(n > 0 ? n : 0));
+        if (n > 0) MultiByteToWideChar(CP_ACP, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
+    }
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
 std::string utf8FromLegacy(const std::string& s) {
     if (isValidUtf8(s)) return s;
 #ifdef _WIN32

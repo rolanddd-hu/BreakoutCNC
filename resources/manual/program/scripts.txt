@@ -1,17 +1,17 @@
 # Scripts & Macros
-keywords: scripts macros lua macro button tool touch warmup park laser offset hooks m6 script home script run script log console clear abort
+keywords: scripts macros lua macro button tool touch warmup park hooks m6 script home script run script log console clear abort
 
 Small programs of your own, one click away. They are written in Lua and can move the machine, ask questions and read inputs.
 
 image: program_scripts.png
-@ 867,11,20,20 | right top 4 | Lua guide | Explains the language with examples.
-@ 7,49,372,29 | left | Macro buttons | A click runs the script. Right-click for more.
-@ 386,49,31,29 | right bottom 5 | New button | Adds a button of your own.
-@ 52,91,188,27 | right | Hooks | Scripts that replace a built-in action.
-@ 7,131,784,26 | left | Run a script | Runs a file once.
-@ 799,131,92,26 | right | Clear log | Empties the list below.
-@ 63,169,749,27 | left bottom 4 | Lua MDI | A single Lua command, sent with **Run**.
-@ 9,213,263,21 | right | Log | What the scripts report.
+@ 862,12,20,20 | right top 4 | Lua guide | Explains the language with examples.
+@ 8,53,301,32 | left | Macro buttons | A click runs the script. Right-click for more.
+@ 317,53,34,32 | right bottom 5 | New button | Adds a button of your own.
+@ 56,99,200,29 | right | Hooks | Scripts that replace a built-in action.
+@ 8,142,772,28 | left | Run a script | Runs a file once.
+@ 788,142,100,28 | right | Clear log | Empties the list below.
+@ 68,184,734,29 | left bottom 4 | Lua MDI | A single Lua command, sent with **Run**.
+@ 13,233,278,20 | right | Log | What the scripts report.
 
 ## Right-click on a macro button
 

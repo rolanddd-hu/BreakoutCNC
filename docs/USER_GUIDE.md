@@ -456,7 +456,9 @@ line at the top of *Probing* must change from *READY (open circuit)* to *CONTACT
 
 - **Manual Toolchange** (default): on M6 the spindle stops, Z retracts to **M6 Safe Z Retract**, optionally moves
   to a park position, and the tool change prompt asks you to change the tool (and probe it). Cycle Start resumes.
-- **Auto Toolchanger (ATC - Automatic M6 Change):** for machines with an automatic changer; **ATC Change Time** is how long a change takes.
+  A tool change typed in the MDI field (`T2 M6`) does not start the program afterwards.
+- **Auto Toolchanger (ATC - Automatic M6 Change):** for machines with an automatic changer. The M6 script does the change; with
+  the script off, the program waits for the **ATC Change Time** with the spindle off and goes on.
 - **Ignore M6:** for single-tool programs that still contain M6.
 
 In both Manual and ATC mode the tool change itself is the Lua script `scripts/mill/m6.lua`: adapt it to your

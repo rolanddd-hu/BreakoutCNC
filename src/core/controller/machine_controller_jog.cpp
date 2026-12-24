@@ -47,6 +47,7 @@ void MachineController::jogStop() {
         cont_jog_target_vel_mm_s_[a] = 0.0;
     }
     if (!cont_jog_active_ && telemetry_.state == ControllerState::Jogging) {
+        keep_tool_change_ = telemetry_.pending_tool_number > 0;
         motionLocked().stopManualMove(); // Step jog / MDI move: controlled stop
     }
 }

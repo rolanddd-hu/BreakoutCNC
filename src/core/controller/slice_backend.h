@@ -58,6 +58,7 @@ public:
                         double feed_mm_min) override;
     bool startJob(size_t start_seg, JobStartMode mode) override;
     bool resumeHeldJob() override;
+    void finishJob() override;
     void pauseJob() override;
     bool controlledStop() override;
     void stopMotion(bool is_estop) override;
@@ -165,6 +166,9 @@ private:
     // When the board will have run every slice sent so far (each slice is 25 ms of motion). Slices are paced by
     // this, not only by acknowledgements: the board acknowledges a slice when it is buffered, not when it has run.
     Clock::time_point board_busy_until_{};
+    Clock::time_point board_moving_until_{}; // The same for the last slice with motion in it
+    // The axes still move, from slices the board holds: a Cancel now would stop them dead and lose the position
+    bool boardMovingLocked() const;
 
     // Board feedback & watchdogs
     bool                   board_report_seen_   = false;
@@ -189,10 +193,14 @@ private:
     // Program segment of the last slice SENT (acknowledgements lag behind) - resume point after a hold
     size_t                last_sent_program_segment_       = 0;
     bool                  last_sent_program_segment_valid_ = false;
+    size_t                last_sent_segment_from_          = 0; // A hold can have ended before it, in this one or a later one
+    size_t                segmentUnderToolLocked() const;       // The segment to go on with after a hold
     bool                  last_sent_from_program_          = false; // false = inside a safe-approach prefix
+    bool                  resumed_in_place_                = false; // The prefix of this run is only a spin-up in the cut
 
     // Feed hold / stop deceleration
     bool hold_decel_active_   = false;
+    bool at_program_stop_     = false; // Waiting at an M0 / M1
     bool hold_needs_replan_   = false;
     bool resume_after_hold_   = false;
     bool stop_after_hold_     = false;
@@ -228,6 +236,7 @@ private:
     bool                   probe_base_valid_ = false;  // Armed at rest, and the counters have followed the motion since
     int32_t                probe_due_steps_ = 0;       // The board must have run these steps...
     Clock::time_point      probe_due_at_{};            // ...soon after this time (probeStoppedByBoardLocked)
+    bool                   probe_stop_ = false;        // Stop pressed: the sequence ends once the axes rest
     bool                   probe_failed_ = false;      // The board stopped and there is no sign of a contact
     std::array<int32_t, 4> probe_base_steps_{}, probe_contact_steps_{};
     std::array<double, 4>  probe_base_machine_{};

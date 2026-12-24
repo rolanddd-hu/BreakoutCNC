@@ -3,6 +3,99 @@
 All notable changes to BreakoutCNC are listed here. The version number is set once, in `project(VERSION ...)` in
 [CMakeLists.txt](CMakeLists.txt); the window titles and the `.exe` file properties pick it up from there.
 
+## Unreleased
+
+### Fixed
+- **A tool change typed in the MDI field started the loaded program** (RNR board and simulator). After `T2 M6` in the MDI
+  field, **Tool Ready** in the dialog of the M6 script, and without the script the button in the bar or **CYCLE START**, started
+  the program, and from its second move instead of the line that was set. A typed tool change now only takes over the new
+  tool: nothing starts, and the program stays on its line. **CYCLE START** is locked until the change is confirmed. Without a
+  loaded program it can be confirmed too.
+- A second tool change typed while a program waited at its own M6 took its place, and the program went on from its second move.
+  It is now refused with a message.
+- On GRBL, grblHAL and FluidNC boards a tool change typed in the MDI field did nothing, without a message. It now works as on
+  the RNR board: spindle off, retract, the M6 script or the button in the bar, and then the new tool is active.
+
+#### Tool changes
+- **M6 Mode was ignored for programs on GRBL, grblHAL and FluidNC boards**: they stopped at every M6 also with *Ignore M6* and
+  *Auto Toolchanger*. They now follow the setting.
+- *Auto Toolchanger* on the RNR board runs the M6 script. It only waited for the **ATC Change Time**; that time now counts when
+  the script is off.
+- **A program could make its last move again after a tool change and ask for the same tool again** (RNR board). It happened when the
+  spindle was already off at the M6 and the computer was busy at that moment. The M6 now waits until the board has finished.
+- A program without an M6 leaves the number of the tool in the spindle as it is (it became T1).
+- After an ignored M6, a start in the middle of the program waits for the spindle to reach its speed.
+- With a tool change as the last thing in a program, confirming the tool ran the program again, and again. It now ends there.
+- **STOP JOG**, a cancelled height map or **ABORT SCRIPT** during a tool change stopped the tool change and the program with it
+  (RNR board and simulator). The tool change now goes on waiting.
+
+#### Starting a program
+- **An axis a program does not name stays where it is.** A program that began with `G0 X8 Y9` took Z to work zero as well. A first
+  move to `X0 Y0` was left out, and the first plunge then went across the workpiece. `G91` counted from zero instead of from the
+  tool. The same after a change of the work offset (`G54` ... `G59`).
+- Drilling cycles with `G98` go back to the height the tool really had, also after `G53`, `G28` or a new Z zero, and go up to R
+  before they move across.
+- A program without `G54` ... `G59` runs in the active work offset and leaves it active. The position shown on GRBL-family boards
+  follows the work offset and the tool length of the program.
+- The A axis is not scaled in inch programs: it is in degrees.
+- After a tool change, **Run From Line** or a restart, the first G0 came down at a slant. It now goes across first, then down.
+- New warnings: when a program counts from where the tool stands, and when it does not say where an arc starts.
+
+#### Feed Hold, Stop and restart
+- **Stop during a program, a jog or a probe move made the position wrong** by up to 1 mm on the RNR board. The axes now slow down and
+  the position stays right.
+- Stop during homing left the limit switches that share an input with a home switch switched off (RNR board).
+- Feed Hold and Stop went through corners and short cuts at rapid speed while slowing down. A hold that ended just before a
+  corner cut the corner off.
+- `M0` or `M1` as the last thing in a program, a feed override change during `M0`, and a second Feed Hold while the spindle spins
+  up now work.
+- GRBL-family boards: a Feed Hold in the moment a program ended or reached a tool change hung. The start button of the machine
+  after a Feed Hold from the application sent no more lines.
+
+#### Probing and height map
+- **The probing routines set the zero from the measured contact**, not from where the probe came to rest.
+- In holes and slots much narrower than entered, the probe no longer runs into the opposite wall. Beside bars and round parts it
+  goes down carefully and stops at a contact. A part wider than the size in the probe settings is reported.
+- **Tool Touch** used a fixed plate of 15 mm. It now uses the plate and the speeds of the probe settings.
+- **Sheet Touch** (BreakoutCut) lit the torch at the end and counted with a fixed head travel of 3.2 mm. The torch stays off, and
+  work zero is the surface of the sheet, with the travel of the probe settings.
+- The height map moves across at the present height first and then down. It went down at a slant, through clamps in the way.
+- A tilted workpiece came out bent at the edges of the height map.
+- A height map that cannot be used, because the machine moves, says so. It did nothing.
+- Homing in the simulator failed when an axis stood far from its switch.
+
+#### Scripts
+- `cnc.set_spindle(0)` and the like switched the output **on**. 0 now means off. Text, impossible numbers, and inputs, outputs and
+  tools that do not exist are errors (tool 65537 was tool 1).
+- `cnc.zero_axis`, `cnc.zero_all` and `cnc.set_work_pos` report an error when they are refused, for example while the machine moves.
+- `cnc.wait_idle` ends with an error when the connection is lost. `cnc.is_moving` includes the pierce delay.
+- New: `cnc.machine_type()`, and `floating_head_travel` in `cnc.get_probe_config()`.
+- The macro buttons of a new BreakoutCut installation are **Sheet Touch**, **Park** and **Laser Offset**. Those of BreakoutMill no
+  longer include **Laser Offset**. That script asks before it moves and does not run on a mill, the spindle warm-up runs only on a mill.
+
+#### Display
+- In a small window the three columns did not fit and half of the settings could not be reached. The toolpath, program and settings
+  columns now scroll sideways, the position and **EMERGENCY STOP** stay in view. The buttons over the toolpath and above the
+  program take more rows instead of being cut off, and the value boxes no longer lie on top of each other.
+- Inputs of GRBL-family boards that do not fit in the bottom strip are behind a button such as **+2**. They lay under *Diagnostics*.
+- The hint for drawing the probing area lay over the zoom box.
+- The message that **CYCLE START** is blocked could fill the program panel with an empty red area.
+- The text of the tool change bar was cut off in a narrow program panel, and **Resume M6** lay over the text of the tool change
+  settings.
+- Long lines in the log of **Scripts & Macros** wrap. The end of an error message, with the reason, was out of view.
+- A macro button is wide enough for its name, and a running script shows its file name instead of the whole path.
+- *Tool Change* says when the **ATC Change Time** is not used because the M6 script is on.
+
+#### Damaged files and typing mistakes
+- A number that cannot be, such as a lost decimal point, could fill the memory or freeze the application: a drilling cycle with
+  millions of pecks in a program, or `G1 X100000 F1` in the MDI field. Such lines are now refused with a message, as are typed moves
+  that would take more than 4 hours.
+- A work offset of more than 1,000,000 mm is refused in the offset dialog, with `G10`, `G92` and in scripts. After a restart it was a
+  different one.
+- Impossible numbers in a damaged settings file or Mach3 profile are left out. They could reach the motion code, and a damaged window
+  size kept the application from starting.
+- A file name with damaged characters in the settings closed the application.
+
 ## 0.5
 
 ### After updating

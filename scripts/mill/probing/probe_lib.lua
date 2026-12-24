@@ -24,9 +24,17 @@ function M.get_config()
     }
 end
 
+-- Moves one axis by a distance at rapid speed (G91 counts for this one command only)
+function M.step(axis, distance)
+    cnc.gcode(string.format("G91 G0 %s%.3f", axis, distance))
+    cnc.wait_idle()
+end
+
 -- Core two-stage probing along a single axis
--- Returns probed coordinate (number) on success, or nil on failure
-function M.touch(axis, travel_dir, max_dist)
+-- Returns the probed work coordinate (number) on success, or nil on failure. The axis runs on a little after the contact:
+-- set zeros from this number, not from where the axis stands
+-- inside: true in a hole, a slot or a pocket. The probe then goes back no further than it came: the other wall may be near
+function M.touch(axis, travel_dir, max_dist, inside)
     axis = string.upper(axis)
     local cfg = M.get_config()
     max_dist = max_dist or cfg.max_travel
@@ -38,6 +46,8 @@ function M.touch(axis, travel_dir, max_dist)
     end
 
     -- 1. Fast approach
+    local name = string.lower(axis)
+    local start = cnc.get_work_pos()[name]
     local res = cnc.probe(axis, signed_travel, cfg.fast_feed)
     if not res.hit then
         cnc.log(string.format("Probe %s: No contact within %.1f mm search travel.", axis, max_dist), true)
@@ -45,9 +55,10 @@ function M.touch(axis, travel_dir, max_dist)
     end
 
     -- 2. Small retract back
-    local back_dir = (travel_dir >= 0) and -cfg.retract or cfg.retract
-    cnc.gcode(string.format("G91 G0 %s%.3f", axis, back_dir))
-    cnc.wait_idle()
+    local back = cfg.retract
+    if inside then back = math.min(back, math.abs(res[name] - start)) end
+    local back_dir = (travel_dir >= 0) and -back or back
+    M.step(axis, back_dir)
     cnc.sleep_ms(80)
 
     -- 3. Slow precision latch
@@ -58,28 +69,46 @@ function M.touch(axis, travel_dir, max_dist)
         return nil
     end
 
-    local hit_pos = res[string.lower(axis)]
+    local hit_pos = res[name]
 
     -- 4. Retract back to start clearance
-    cnc.gcode(string.format("G91 G0 %s%.3f", axis, back_dir))
-    cnc.wait_idle()
-    cnc.gcode("G90")
+    M.step(axis, back_dir)
 
     return hit_pos
 end
 
--- Drives one axis to a work position at the probing feed, on a way that should be free. The motion is stopped when the
--- probe touches something. Returns true when the position was reached.
+-- Moves the work zero of one axis so that `coord` (as returned by M.touch) becomes `value`
+function M.set_zero_at(axis, coord, value)
+    local new_pos = cnc.get_work_pos()[string.lower(axis)] - coord + value
+    cnc.set_work_pos(axis, new_pos)
+    cnc.gcode(string.format("G90 G92 %s%.4f", axis, new_pos))
+    cnc.wait_idle()
+end
+
+-- Drives one axis to a work position at the probing feed, on a way that should be free. This is a probe move: when the probe
+-- touches something, the board stops at once and it goes back a little. Returns true when the position was reached.
 function M.guarded_move(axis, target)
-    cnc.gcode(string.format("G90 G1 %s%.3f F%.1f", axis, target, M.get_config().fast_feed))
-    repeat
-        cnc.sleep_ms(20)
-        if cnc.is_probe_tripped() then
-            cnc.log(string.format("Probe touched something on the way in %s. Stopped: jog the probe free.", axis), true)
-            cnc.stop()
-            return false
-        end
-    until not cnc.is_moving()
+    local name = string.lower(axis)
+    local feed = M.get_config().fast_feed
+    if not cnc.board().connected then -- Simulator: nothing to touch, but every probe move finds a contact there
+        cnc.gcode(string.format("G90 G1 %s%.3f F%.1f", axis, target, feed))
+        cnc.wait_idle()
+        return true
+    end
+    local start = cnc.get_work_pos()[name]
+    local distance = target - start
+    if math.abs(distance) < 0.005 then return true end
+    local res = cnc.probe(axis, distance, feed)
+    if res.hit or cnc.is_probe_tripped() then
+        cnc.log(string.format("Probe touched something on the way in %s and stopped.", axis), true)
+        local back = math.min(M.get_config().retract, math.abs(cnc.get_work_pos()[name] - start))
+        if back > 0.0 then M.step(axis, (distance > 0) and -back or back) end
+        return false
+    end
+    if math.abs(cnc.get_work_pos()[name] - target) > 0.05 then
+        cnc.log(string.format("The way in %s was not finished.", axis), true)
+        return false
+    end
     return true
 end
 
@@ -100,11 +129,8 @@ function M.probe_z(on_workpiece)
     local hit_z = M.touch("Z", -1, cfg.max_travel)
     if not hit_z then return false end
 
-    -- Set Work Z: M.touch already retracted by cfg.retract above contact point
-    local current_z = z_target + cfg.retract
-    cnc.set_work_pos("Z", current_z)
-    cnc.gcode(string.format("G90 G92 Z%.4f", current_z))
-    cnc.wait_idle()
+    -- Set Work Z: the contact point is the plate surface or the workpiece
+    M.set_zero_at("Z", hit_z, z_target)
 
     -- Retract to clearance above plate or workpiece
     local safe_retract_z = z_target + cfg.retract + 5.0
@@ -137,11 +163,7 @@ function M.probe_outside_edge(axis, travel_dir, set_zero, max_dist)
     local edge_coord = (travel_dir > 0) and (hit_pos + cfg.tip_radius) or (hit_pos - cfg.tip_radius)
 
     if set_zero ~= false then
-        -- M.touch retracted by cfg.retract away from hit_pos; edge is at edge_coord
-        local current_offset = -travel_dir * (cfg.retract + cfg.tip_radius)
-        cnc.set_work_pos(axis, current_offset)
-        cnc.gcode(string.format("G90 G92 %s%.4f", axis, current_offset))
-        cnc.wait_idle()
+        M.set_zero_at(axis, edge_coord, 0.0)
         cnc.log(string.format("Outside %s Edge set to 0.000 mm (Tip compensated: %.3f mm)", axis, cfg.tip_radius))
     else
         cnc.log(string.format("Outside %s Edge found at %.3f mm", axis, edge_coord))
@@ -186,16 +208,13 @@ function M.probe_inside_edge(axis, travel_dir, set_zero)
     local cfg = M.get_config()
     cnc.log(string.format("Probing Inside Wall %s (%s)...", axis, (travel_dir > 0) and "+" or "-"))
 
-    local hit_pos = M.touch(axis, travel_dir)
+    local hit_pos = M.touch(axis, travel_dir, nil, true)
     if not hit_pos then return false end
 
     local wall_coord = (travel_dir > 0) and (hit_pos + cfg.tip_radius) or (hit_pos - cfg.tip_radius)
 
     if set_zero ~= false then
-        local current_offset = -travel_dir * (cfg.retract + cfg.tip_radius)
-        cnc.set_work_pos(axis, current_offset)
-        cnc.gcode(string.format("G90 G92 %s%.4f", axis, current_offset))
-        cnc.wait_idle()
+        M.set_zero_at(axis, wall_coord, 0.0)
         cnc.log(string.format("Inside %s Wall set to 0.000 mm", axis))
     end
 
@@ -206,11 +225,13 @@ function M.probe_inside_corner(dir_x, dir_y)
     local cfg = M.get_config()
     cnc.log("Probing Inside Pocket Corner...")
 
+    local start_x = cnc.get_work_pos().x
     local ok_x, x_val = M.probe_inside_edge("X", dir_x, true)
     if not ok_x then return false end
 
-    cnc.gcode(string.format("G91 G0 X%.3f", (dir_x > 0) and -cfg.retract or cfg.retract))
-    cnc.wait_idle()
+    -- A little further from this wall for the way in Y, but not beyond the start (the wall is X0 now)
+    local room = math.abs((start_x - x_val) - cnc.get_work_pos().x)
+    M.step("X", (dir_x > 0) and -math.min(cfg.retract, room) or math.min(cfg.retract, room))
 
     local ok_y, y_val = M.probe_inside_edge("Y", dir_y, true)
     if not ok_y then return false end
@@ -231,15 +252,16 @@ function M.probe_inside_bore_center()
     cnc.log(string.format("Probing Inside Bore Center (Approx Diam: %.1f mm)...", cfg.diameter))
 
     -- Probe X-
-    local x_minus = M.touch("X", -1, search_dist)
+    local start = cnc.get_work_pos()
+    local x_minus = M.touch("X", -1, search_dist, true)
     if not x_minus then return false end
 
-    -- Return to starting center X
-    cnc.gcode(string.format("G90 G0 X%.3f", (x_minus + cfg.retract + (approx_r * 0.5))))
+    -- Back to where it started: this place is free, whatever the real diameter is
+    cnc.gcode(string.format("G90 G0 X%.3f", start.x))
     cnc.wait_idle()
 
     -- Probe X+
-    local x_plus = M.touch("X", 1, search_dist)
+    local x_plus = M.touch("X", 1, search_dist, true)
     if not x_plus then return false end
 
     -- Center X is midpoint
@@ -248,14 +270,14 @@ function M.probe_inside_bore_center()
     cnc.wait_idle()
 
     -- Probe Y-
-    local y_minus = M.touch("Y", -1, search_dist)
+    local y_minus = M.touch("Y", -1, search_dist, true)
     if not y_minus then return false end
 
-    cnc.gcode(string.format("G90 G0 Y%.3f", (y_minus + cfg.retract + (approx_r * 0.5))))
+    cnc.gcode(string.format("G90 G0 Y%.3f", start.y))
     cnc.wait_idle()
 
     -- Probe Y+
-    local y_plus = M.touch("Y", 1, search_dist)
+    local y_plus = M.touch("Y", 1, search_dist, true)
     if not y_plus then return false end
 
     local center_y = (y_minus + y_plus) * 0.5
@@ -282,13 +304,15 @@ function M.probe_inside_slot_center(axis)
     local search_dist = (approx_w * 0.5) + 10.0
     cnc.log(string.format("Probing Inside %s Slot Center...", axis))
 
-    local p_minus = M.touch(axis, -1, search_dist)
+    local start = cnc.get_work_pos()[string.lower(axis)]
+    local p_minus = M.touch(axis, -1, search_dist, true)
     if not p_minus then return false end
 
-    cnc.gcode(string.format("G90 G0 %s%.3f", axis, p_minus + cfg.retract + (approx_w * 0.4)))
+    -- Back to where it started: this place is free, whatever the real width is
+    cnc.gcode(string.format("G90 G0 %s%.3f", axis, start))
     cnc.wait_idle()
 
-    local p_plus = M.touch(axis, 1, search_dist)
+    local p_plus = M.touch(axis, 1, search_dist, true)
     if not p_plus then return false end
 
     local center = (p_minus + p_plus) * 0.5
@@ -318,14 +342,20 @@ function M.probe_outside_web_center(axis)
     -- Step 1: Record safe Z clearance above the boss/web
     local cur_z = cnc.get_work_pos().z
 
+    -- Down beside the part. With a size that is much too small the probe is still above it: it stops at the first contact
+    local function plunge()
+        if M.guarded_move("Z", cur_z - plunge_depth) then return true end
+        cnc.gcode(string.format("G90 G0 Z%.3f", cur_z))
+        cnc.wait_idle()
+        cnc.log(string.format("The part is wider than the %.1f mm in the probe settings.", approx_w), true)
+        return false
+    end
+
     -- Step 2: Traverse to negative side
-    cnc.gcode(string.format("G91 G0 %s-%.3f", axis, clearance_dist))
-    cnc.wait_idle()
+    M.step(axis, -clearance_dist)
 
     -- Step 3: Plunge Z down into probe depth
-    cnc.gcode(string.format("G91 G0 Z-%.3f", plunge_depth))
-    cnc.wait_idle()
-    cnc.gcode("G90")
+    if not plunge() then return false end
 
     -- Step 4: Touch side 1 (+ direction toward center)
     local p_minus = M.touch(axis, 1, clearance_dist + 5.0)
@@ -340,13 +370,10 @@ function M.probe_outside_web_center(axis)
     cnc.wait_idle()
 
     -- Step 6: Traverse over web to positive side
-    cnc.gcode(string.format("G91 G0 %s%.3f", axis, clearance_dist * 2.0))
-    cnc.wait_idle()
+    M.step(axis, clearance_dist * 2.0)
 
     -- Step 7: Plunge Z down into probe depth
-    cnc.gcode(string.format("G91 G0 Z-%.3f", plunge_depth))
-    cnc.wait_idle()
-    cnc.gcode("G90")
+    if not plunge() then return false end
 
     -- Step 8: Touch side 2 (- direction toward center)
     local p_plus = M.touch(axis, -1, clearance_dist + 5.0)

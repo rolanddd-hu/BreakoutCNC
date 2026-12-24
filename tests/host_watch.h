@@ -50,8 +50,8 @@ private:
 
 // Runs `body`, which counts its checks in `checks` and `failures`. Failures count at once when the computer kept up, else
 // the body is run again, ten times at most: a fault of the program fails every time.
-template <typename Body>
-void whileHostKeepsUp(int& checks, int& failures, const Body& body) {
+template <typename Counter, typename Body>
+void whileHostKeepsUp(Counter& checks, Counter& failures, const Body& body) {
     constexpr int kTries = 10;
     for (int i = 1;; ++i) {
         const int checks_before = checks, failures_before = failures;
@@ -62,7 +62,7 @@ void whileHostKeepsUp(int& checks, int& failures, const Body& body) {
             if (failures != failures_before) std::printf("  (longest wait for the computer: %d ms, run %d)\n", held, i);
             return;
         }
-        std::printf("  The computer held the test up for %d ms: the last %d failed checks do not count, once more\n", held, failures - failures_before);
+        std::printf("  The computer held the test up for %d ms: the last %d failed checks do not count, once more\n", held, int(failures) - failures_before);
         checks = checks_before;
         failures = failures_before;
     }

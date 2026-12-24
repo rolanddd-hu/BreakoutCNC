@@ -7,10 +7,9 @@
 
 namespace rnr::util {
 
-// UTF-8 string -> path (any character, on every platform)
-inline std::filesystem::path pathFromUtf8(const std::string& utf8) {
-    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
-}
+// UTF-8 string -> path (any character, on every platform). A name that is not UTF-8 (damaged settings, an old script) is
+// taken in the ANSI code page: std::filesystem throws for it on Windows, and that ended the program.
+std::filesystem::path pathFromUtf8(const std::string& utf8);
 
 // path -> UTF-8 string
 inline std::string pathToUtf8(const std::filesystem::path& p) {

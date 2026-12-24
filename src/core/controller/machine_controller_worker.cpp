@@ -328,6 +328,7 @@ void MachineController::workerLoop() {
 
             boardLinkLocked().readBoard(got_any, rep, usb_open_now);
             evaluateInputsAndEndStopsLocked();
+            noteJobPlaceLocked();
             tickSwitchCheckLocked();
 
             if (has_pending_config_ && !motionActiveLocked() && telemetry_.state != ControllerState::PausedHold) {

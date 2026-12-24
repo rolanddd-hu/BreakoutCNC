@@ -83,6 +83,7 @@ struct TelemetrySnapshot {
     double      active_tlo_mm           = 0.0;
     bool        tool_reference_measured = false; // Reference tool measured since startup / Z homing
     uint16_t    pending_tool_number     = 0;
+    bool        pending_tool_typed      = false; // The waiting tool change was typed (MDI): it ends without starting the program
     std::string pending_tool_description;
     uint16_t    commanded_spindle_rpm   = 12000;
     uint16_t    program_spindle_rpm     = 12000; // Programmatic speed from G-Code (S word)

@@ -21,6 +21,10 @@ image: start_window.png
 
 Both look the same and share most pages of this manual. What is only in BreakoutCut has its own group, *BreakoutCut*.
 
+## In a small window
+
+The middle and the right column scroll sideways when the window is too narrow for all three. The bar is below the program. The left column with **EMERGENCY STOP** always stays in view. **MINIMAL** in the title bar needs less room.
+
 ## Using this manual
 
 - `F1` or the **?** button in the title bar opens and closes it. It has its own window: you can move it, make it bigger and keep it open while you work.

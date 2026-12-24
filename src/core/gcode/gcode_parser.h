@@ -54,6 +54,7 @@ struct ParseResult {
     double                             total_rapid_length_mm = 0.0;
     size_t                             pierce_count          = 0;
     size_t                             tool_change_count     = 0;
+    size_t                             first_tool_change     = SIZE_MAX; // Segment of the first M6: before it the tool in the spindle is not known
     std::map<uint16_t, std::string>    tool_descriptions;
 
     // Diagnostics: a program with errors must not be executed (the controller refuses Cycle Start).
@@ -61,6 +62,10 @@ struct ParseResult {
     std::vector<ParseMessage>          warnings;
     // Axes moved in machine coordinates (G53 / G28 / G30): these axes must be homed before running.
     uint8_t                            machine_axes_used     = 0;
+    // Axes that count from where the tool stands at the start (G91 or G92 before the axis was named)
+    uint8_t                            start_relative_axes   = 0;
+    bool                               uses_active_workspace = false; // Moves before any G54 ... G59
+    std::array<double, 4>              parse_offset_mm{};     // The work offset the previews were made with
     size_t                             spindle_on_without_m5_line = SIZE_MAX; // Last M3 / M4 with no M5 / M2 / M30 after it
     bool                               ends_with_program_end = false; // M2 / M30: all outputs off when the job ends
 
@@ -76,6 +81,11 @@ struct ParseOptions {
     double initial_feed_mm_min  = 0.0;   // Modal F carried in from previous MDI commands (0 = none)
     // How G43 is treated: only NotConfigured produces the "tool length offsets ignored" warning
     core::ToolLengthMode tool_length_mode = core::ToolLengthMode::NotConfigured;
+    // Work coordinate system in effect before the first block: 0 = G54 ... 5 = G59, core::kActiveWorkspace
+    uint8_t initial_workspace = 0;
+    // A program to run later: where the tool will be is not known, start_pos_mm is only for the drawing. An axis then
+    // stays where it is until the program names it (ToolpathSegment::axisFrame).
+    bool   start_unknown = false;
 };
 
 struct GCodeWord {

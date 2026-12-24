@@ -60,6 +60,48 @@ int parseAxis(lua_State* L, int arg_idx) {
     return luaL_argerror(L, arg_idx, "axis must be \"X\", \"Y\", \"Z\", \"A\" or 0..3");
 }
 
+// On/off argument. In Lua 0 and "off" count as true: cnc.set_spindle(0) switched the spindle on
+bool parseOnOff(lua_State* L, int arg_idx) {
+    switch (lua_type(L, arg_idx)) {
+        case LUA_TNONE:
+        case LUA_TNIL:     return false;
+        case LUA_TBOOLEAN: return lua_toboolean(L, arg_idx) != 0;
+        case LUA_TNUMBER:  return lua_tonumber(L, arg_idx) != 0.0;
+        default:           return luaL_argerror(L, arg_idx, "true or false expected") != 0;
+    }
+}
+
+// A result of 0/0 or 1/0 in the script must not become a position, a distance or a speed
+double finiteNumber(lua_State* L, int arg_idx) {
+    const double v = luaL_checknumber(L, arg_idx);
+    luaL_argcheck(L, std::isfinite(v) && std::abs(v) <= 1.0e6, arg_idx, "number out of range");
+    return v;
+}
+
+int intInRange(lua_State* L, int arg_idx, int min, int max, const char* what) {
+    const lua_Integer v = luaL_checkinteger(L, arg_idx);
+    luaL_argcheck(L, v >= min && v <= max, arg_idx, what);
+    return static_cast<int>(v);
+}
+
+bool inMotionState(const core::TelemetrySnapshot& t) {
+    return t.state == core::ControllerState::RunningGCode || t.state == core::ControllerState::Jogging ||
+           t.state == core::ControllerState::Homing || t.state == core::ControllerState::Probing ||
+           t.state == core::ControllerState::DwellPierce;
+}
+
+bool isMoving(const core::TelemetrySnapshot& t) {
+    return t.current_feed_mm_min > 0.1 || inMotionState(t);
+}
+
+// Zeroing is refused while the machine moves. The script must not go on as if it had been done
+int raiseIfNotAt(lua_State* L, const char* what, core::IMotionController& c, size_t axis, double value) {
+    const auto t = c.getTelemetry();
+    if (!inMotionState(t) && std::abs(t.work_pos_mm[axis] - value) < 5e-3) return 0;
+    const std::string why = inMotionState(t) ? "the machine is moving, use cnc.wait_idle() first" : t.active_fault_message;
+    return luaL_error(L, "%s rejected%s%s%s", what, why.empty() ? "" : " (", why.c_str(), why.empty() ? "" : ")");
+}
+
 
 // ----------------------------------------------------------------------------
 // Motion & G-Code Functions
@@ -90,13 +132,14 @@ int l_cnc_wait_idle(lua_State* L) {
 
     double timeout_sec = 0.0;
     if (lua_gettop(L) >= 1 && !lua_isnil(L, 1)) {
-        timeout_sec = luaL_checknumber(L, 1);
+        timeout_sec = finiteNumber(L, 1);
     }
 
     // Brief sleep to allow motion thread to pick up queued slices (e.g. from cnc.gcode MDI)
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
 
     auto start = std::chrono::steady_clock::now();
+    bool moved = false;
     while (true) {
         if (ctx->cancellation_check && ctx->cancellation_check()) {
             return luaL_error(L, "Script execution cancelled by operator / E-STOP");
@@ -106,16 +149,14 @@ int l_cnc_wait_idle(lua_State* L) {
         if (telem.state == core::ControllerState::EStop) {
             return luaL_error(L, "Script aborted: Emergency Stop is active");
         }
+        if (moved && telem.state == core::ControllerState::Disconnected) {
+            return luaL_error(L, "Script aborted: the connection to the board was lost");
+        }
 
-        bool is_moving = (telem.current_feed_mm_min > 0.1) ||
-                         (telem.state == core::ControllerState::RunningGCode) ||
-                         (telem.state == core::ControllerState::Jogging) ||
-                         (telem.state == core::ControllerState::Homing) ||
-                         (telem.state == core::ControllerState::Probing) ||
-                         (telem.state == core::ControllerState::DwellPierce);
-        if (!is_moving) {
+        if (!isMoving(telem)) {
             break;
         }
+        moved = true;
 
         if (timeout_sec > 0.0) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -137,28 +178,20 @@ int l_cnc_is_moving(lua_State* L) {
         lua_pushboolean(L, false);
         return 1;
     }
-    auto telem = ctx->controller->getTelemetry();
-    bool moving = (telem.current_feed_mm_min > 0.1) ||
-                  (telem.state == core::ControllerState::RunningGCode) ||
-                  (telem.state == core::ControllerState::Jogging) ||
-                  (telem.state == core::ControllerState::Homing) ||
-                  (telem.state == core::ControllerState::Probing);
-    lua_pushboolean(L, moving);
+    lua_pushboolean(L, isMoving(ctx->controller->getTelemetry()));
     return 1;
 }
 
 int l_cnc_sleep_ms(lua_State* L) {
     ApiContext* ctx = getContext(L);
-    int ms = static_cast<int>(luaL_checkinteger(L, 1));
-    if (ms <= 0) return 0;
-
-    const int kStep = 10;
-    for (int passed = 0; passed < ms; passed += kStep) {
+    const lua_Integer ms = luaL_checkinteger(L, 1);
+    luaL_argcheck(L, ms <= 24 * 3600 * 1000, 1, "at most 24 hours");
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
         if (ctx && ctx->cancellation_check && ctx->cancellation_check()) {
             return luaL_error(L, "Script execution cancelled by operator / E-STOP");
         }
-        int cur_sleep = std::min(kStep, ms - passed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(cur_sleep));
+        std::this_thread::sleep_until(std::min(end, std::chrono::steady_clock::now() + std::chrono::milliseconds(10)));
     }
     return 0;
 }
@@ -220,12 +253,14 @@ int l_cnc_zero_axis(lua_State* L) {
     if (!ctx || !ctx->controller) return 0;
     int axis = parseAxis(L, 1);
     ctx->controller->zeroWorkAxis(static_cast<core::Axis>(axis));
-    return 0;
+    return raiseIfNotAt(L, "cnc.zero_axis", *ctx->controller, static_cast<size_t>(axis), 0.0);
 }
 
 int l_cnc_zero_all(lua_State* L) {
     ApiContext* ctx = getContext(L);
-    if (ctx && ctx->controller) ctx->controller->zeroAllWorkAxes();
+    if (!ctx || !ctx->controller) return 0;
+    ctx->controller->zeroAllWorkAxes();
+    for (size_t a = 0; a < 4; ++a) raiseIfNotAt(L, "cnc.zero_all", *ctx->controller, a, 0.0);
     return 0;
 }
 
@@ -278,7 +313,7 @@ int l_cnc_is_homed(lua_State* L) {
 int l_cnc_set_spindle(lua_State* L) {
     ApiContext* ctx = getContext(L);
     if (!ctx || !ctx->controller) return 0;
-    bool enable = lua_toboolean(L, 1) != 0;
+    const bool enable = parseOnOff(L, 1);
     ctx->controller->setTorchOrSpindle(enable);
     return 0;
 }
@@ -317,7 +352,7 @@ int l_cnc_get_spindle_rpm(lua_State* L) {
 int l_cnc_set_torch(lua_State* L) {
     ApiContext* ctx = getContext(L);
     if (!ctx || !ctx->controller) return 0;
-    bool enable = lua_toboolean(L, 1) != 0;
+    const bool enable = parseOnOff(L, 1);
     ctx->controller->setTorchOrSpindle(enable);
     return 0;
 }
@@ -339,11 +374,7 @@ int l_cnc_get_input(lua_State* L) {
         lua_pushboolean(L, false);
         return 1;
     }
-    int pin = static_cast<int>(luaL_checkinteger(L, 1)); // 1..12
-    if (pin < 1 || pin > 12) {
-        lua_pushboolean(L, false);
-        return 1;
-    }
+    const int pin = intInRange(L, 1, 1, 12, "input must be 1..12");
     auto telem = ctx->controller->getTelemetry();
     bool active = (telem.inputs_bitmask & (1 << (pin - 1))) != 0;
     lua_pushboolean(L, active);
@@ -364,11 +395,9 @@ int l_cnc_get_inputs_mask(lua_State* L) {
 int l_cnc_set_output(lua_State* L) {
     ApiContext* ctx = getContext(L);
     if (!ctx || !ctx->controller) return 0;
-    int out_idx = static_cast<int>(luaL_checkinteger(L, 1)); // Physical OUT1..OUT4
-    bool enable = lua_toboolean(L, 2) != 0;
-    if (out_idx >= 1 && out_idx <= 4) {
-        ctx->controller->setPhysicalOutput(static_cast<uint8_t>(out_idx), enable);
-    }
+    const int out_idx = intInRange(L, 1, 1, 4, "output must be 1..4"); // Physical OUT1..OUT4
+    const bool enable = parseOnOff(L, 2);
+    ctx->controller->setPhysicalOutput(static_cast<uint8_t>(out_idx), enable);
     return 0;
 }
 
@@ -378,9 +407,9 @@ int l_cnc_get_output(lua_State* L) {
         lua_pushboolean(L, false);
         return 1;
     }
-    int out_idx = static_cast<int>(luaL_checkinteger(L, 1)); // Physical OUT1..OUT4
+    const int out_idx = intInRange(L, 1, 1, 4, "output must be 1..4"); // Physical OUT1..OUT4
     auto telem = ctx->controller->getTelemetry();
-    bool active = (out_idx >= 1 && out_idx <= 4) && ((telem.physical_outputs_bitmask & (1 << (out_idx - 1))) != 0);
+    bool active = (telem.physical_outputs_bitmask & (1 << (out_idx - 1))) != 0;
     lua_pushboolean(L, active);
     return 1;
 }
@@ -414,8 +443,9 @@ int l_cnc_probe(lua_State* L) {
     if (!ctx || !ctx->controller) return 0;
 
     int axis = parseAxis(L, 1);
-    double max_travel_mm = luaL_checknumber(L, 2); // Signed search distance (e.g. -20 = probe toward -)
-    double feed_mm_min = luaL_checknumber(L, 3);
+    double max_travel_mm = finiteNumber(L, 2); // Signed search distance (e.g. -20 = probe toward -)
+    double feed_mm_min = finiteNumber(L, 3);
+    luaL_argcheck(L, feed_mm_min > 0.0, 3, "feed must be above 0 mm/min");
 
     // G38.2-style raw probe: stops on contact, no offset changes and no automatic retract
     ctx->controller->probeRaw(static_cast<core::Axis>(axis), max_travel_mm, feed_mm_min);
@@ -448,9 +478,9 @@ int l_cnc_set_work_pos(lua_State* L) {
     ApiContext* ctx = getContext(L);
     if (!ctx || !ctx->controller) return 0;
     int axis = parseAxis(L, 1);
-    double value = luaL_checknumber(L, 2);
+    double value = finiteNumber(L, 2);
     ctx->controller->setWorkPosition(static_cast<core::Axis>(axis), value);
-    return 0;
+    return raiseIfNotAt(L, "cnc.set_work_pos", *ctx->controller, static_cast<size_t>(axis), value);
 }
 
 // cnc.get_probe_config(): returns the operator's touch-probe settings from the UI
@@ -471,10 +501,24 @@ int l_cnc_get_probe_config(lua_State* L) {
     lua_pushnumber(L, p.probe_depth_mm);      lua_setfield(L, -2, "probe_depth");
     lua_pushnumber(L, p.approx_size_x_mm);    lua_setfield(L, -2, "size_x");
     lua_pushnumber(L, p.approx_size_y_mm);    lua_setfield(L, -2, "size_y");
+    lua_pushnumber(L, p.floating_head_travel_mm); lua_setfield(L, -2, "floating_head_travel");
+    return 1;
+}
+
+// cnc.machine_type(): "mill", "plasma" or "laser". OUT1 is a spindle on the first, a torch or a laser on the others
+int l_cnc_machine_type(lua_State* L) {
+    ApiContext* ctx = getContext(L);
+    const char* type = "mill";
+    if (ctx && ctx->controller) {
+        const auto cfg = ctx->controller->getConfig();
+        if (!cfg.is_mill) type = cfg.operation_mode == core::OperationMode::Laser ? "laser" : "plasma";
+    }
+    lua_pushstring(L, type);
     return 1;
 }
 
 // cnc.get_tool_change_config(): returns M6 tool change settings (move_to_park_xy, park_x, park_y, safe_z, mode)
+// and from_program: false for a tool change typed in the MDI field, which does not start the program afterwards
 int l_cnc_get_tool_change_config(lua_State* L) {
     ApiContext* ctx = getContext(L);
     lua_newtable(L);
@@ -486,6 +530,8 @@ int l_cnc_get_tool_change_config(lua_State* L) {
     lua_pushnumber(L, tc.park_y_mm);        lua_setfield(L, -2, "park_y");
     lua_pushnumber(L, tc.safe_z_mm);        lua_setfield(L, -2, "safe_z");
     lua_pushinteger(L, static_cast<int>(tc.mode)); lua_setfield(L, -2, "mode");
+    const auto telem = ctx->controller->getTelemetry();
+    lua_pushboolean(L, !(telem.pending_tool_number > 0 && telem.pending_tool_typed)); lua_setfield(L, -2, "from_program");
     return 1;
 }
 
@@ -507,7 +553,7 @@ int l_cnc_get_tool_length_mode(lua_State* L) {
 // cnc.get_tool_length(tool): length (mm, relative to the reference tool) or nil if not in the tool table
 int l_cnc_get_tool_length(lua_State* L) {
     ApiContext* ctx = getContext(L);
-    const auto tool = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    const auto tool = static_cast<uint16_t>(intInRange(L, 1, 0, 65535, "tool number out of range"));
     if (!ctx || !ctx->controller) {
         lua_pushnil(L);
         return 1;
@@ -526,7 +572,7 @@ int l_cnc_get_tool_length(lua_State* L) {
 // stores its length in the tool table. Returns the length, or raises an error if it failed.
 int l_cnc_measure_tool_length(lua_State* L) {
     ApiContext* ctx = getContext(L);
-    const auto tool = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    const auto tool = static_cast<uint16_t>(intInRange(L, 1, 1, 255, "tool must be 1..255"));
     if (!ctx || !ctx->controller) return 0;
 
     const auto before = ctx->controller->getConfig();
@@ -656,7 +702,7 @@ int l_cnc_get_feed_override(lua_State* L) {
 int l_cnc_set_feed_override(lua_State* L) {
     ApiContext* ctx = getContext(L);
     if (!ctx || !ctx->controller) return 0;
-    float pct = static_cast<float>(luaL_checknumber(L, 1));
+    float pct = static_cast<float>(finiteNumber(L, 1));
     ctx->controller->setFeedOverride(pct);
     return 0;
 }
@@ -775,15 +821,20 @@ int l_cnc_input_number(lua_State* L) {
     req.title   = luaL_checkstring(L, 1);
     req.message = luaL_checkstring(L, 2);
     double def = 0.0;
-    if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) def = luaL_checknumber(L, 3);
-    if (lua_gettop(L) >= 4 && !lua_isnil(L, 4)) req.min_value = luaL_checknumber(L, 4);
-    if (lua_gettop(L) >= 5 && !lua_isnil(L, 5)) req.max_value = luaL_checknumber(L, 5);
+    auto number = [&](int idx) { // Without a limit math.huge is fine, 0/0 is not
+        const double v = luaL_checknumber(L, idx);
+        luaL_argcheck(L, !std::isnan(v), idx, "not a number");
+        return v;
+    };
+    if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) def = number(3);
+    if (lua_gettop(L) >= 4 && !lua_isnil(L, 4)) req.min_value = number(4);
+    if (lua_gettop(L) >= 5 && !lua_isnil(L, 5)) req.max_value = number(5);
     if (req.min_value > req.max_value) {
         return luaL_error(L, "cnc.input_number: min (%f) is greater than max (%f)", req.min_value, req.max_value);
     }
     def = std::clamp(def, req.min_value, req.max_value);
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%g", def);
+    std::snprintf(buf, sizeof(buf), "%.10g", def); // "%g" gave 1234.57 for 1234.567, and OK returned that
     req.default_value = buf;
     if (!ctx || !ctx->input_handler) {
         lua_pushnumber(L, def);
@@ -890,6 +941,7 @@ void ScriptApi::registerApi(
     lua_pushcfunction(L, l_cnc_get_pending_tool);lua_setfield(L, -2, "get_pending_tool");
     lua_pushcfunction(L, l_cnc_get_feed_override);lua_setfield(L, -2, "get_feed_override");
     lua_pushcfunction(L, l_cnc_board);            lua_setfield(L, -2, "board");
+    lua_pushcfunction(L, l_cnc_machine_type);     lua_setfield(L, -2, "machine_type");
     lua_pushcfunction(L, l_cnc_set_feed_override);lua_setfield(L, -2, "set_feed_override");
 
     // Safety & Prompts

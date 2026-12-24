@@ -12,6 +12,8 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 // Maximum chord deviation from the true arc when tessellating G2/G3 (mm)
 constexpr double kArcSagittaMm = 0.005;
+constexpr double kMaxWordValue = 1e7;   // No position, feed or time in a program is larger (10 km)
+constexpr double kMaxPecks     = 5000.0; // Of one hole: 1 m deep in steps of 0.2 mm
 
 double calcDist4D(const std::array<double, 4>& a, const std::array<double, 4>& b) {
     double dx = b[0] - a[0];
@@ -154,6 +156,10 @@ bool tokenizeBlock(const std::string& raw_line, std::vector<GCodeWord>& words, s
             if (error) *error = std::string("Letter '") + c + "' has no numeric value";
             return false;
         }
+        if (std::abs(val) > kMaxWordValue && c != 'N' && c != 'O') { // A damaged file, a lost decimal point
+            if (error) *error = "The number after " + std::string(1, c) + " is too large (" + formatGCode(c, val) + ")";
+            return false;
+        }
         words.push_back({c, val});
     }
     return true;
@@ -195,6 +201,9 @@ public:
         cur_pos       = start_pos_mm;
         canned_init_z = cur_pos[2];
         feed_mm_min   = options.initial_feed_mm_min;
+        current_wcs   = options.initial_workspace;
+        if (options.start_unknown) axis_frame.fill(core::kAxisFromStart);
+        result.parse_offset_mm = work_offset_mm;
     }
 
     ParseResult run(const std::string& gcode_text);
@@ -221,6 +230,16 @@ private:
     void emitLinearSegment(const std::array<double, 4>& p0, const std::array<double, 4>& p1, core::SegmentType seg_type,
                            size_t line_idx, double seg_feed, bool keep_zero_length = false);
     void emitBlockMove(core::SegmentType seg_type);
+    void selectWorkspace(uint8_t index);
+    void movedFromStart(size_t axis);
+    bool heightUnknown() const { return (held_axes & 0x04U) != 0 || axis_frame[2] != g92_frame[2]; }
+    // What the Z values of this line count from, also after the next G54 ... G59
+    uint8_t heightFrame() const {
+        return g92_frame[2] != core::kAxisInProgram ? g92_frame[2] : static_cast<uint8_t>(core::kAxisInWorkspace + current_wcs);
+    }
+    using Floors = std::vector<core::MachineTarget::Floor>;
+    void holdHeight(uint8_t frame, double mm, Floors floors);
+    void releaseToMachine(size_t axis);
     void releaseHeld(uint8_t axes);
     uint32_t heldTarget();
     void emitMachineMove(const std::array<double, 4>& machine_target, uint8_t machine_axes, bool rapid, size_t line_idx);
@@ -249,6 +268,11 @@ private:
     bool   warned_no_q     = false; // Warned once per cycle
     double canned_z_mm     = 0.0;
     double canned_init_z   = 0.0;
+    // The height before the cycle when it is only known at run time (heightUnknown()): what G98 returns to
+    bool    canned_init_held  = false;
+    uint8_t canned_init_frame = core::kAxisInProgram;
+    double  canned_init_mm    = 0.0;
+    Floors  canned_init_floors;
     bool   program_ended   = false;
     bool   warned_g43      = false;
     bool   warned_after_end = false;
@@ -270,6 +294,15 @@ private:
     uint8_t               held_axes = 0;
     std::array<double, 4> held_mm{};
     uint32_t              held_target = core::kNoMachineTarget; // Table entry of the current held state (on first use)
+    uint8_t               held_z_frame = core::kAxisInProgram;   // MachineTarget::z_frame, z_floors
+    Floors                held_z_floors;
+    // What cur_pos counts from, for each axis (ToolpathSegment::axisFrame), and what it goes back to when it is named: the
+    // work coordinates, or the frame a G92 was given in
+    std::array<uint8_t, 4> axis_frame{};
+    std::array<uint8_t, 4> g92_frame{};
+    bool                  warned_from_start = false;
+    bool                  warned_arc_start  = false;
+    bool                  warned_rotated    = false;
     double rot_cos = 1.0, rot_sin = 0.0;
     bool     exact_stop        = false; // G61 / G61.1 in effect (G64 = constant velocity)
     double   corner_tolerance_mm = 0.0; // G64 P in effect, 0 = the machine setting
@@ -308,6 +341,8 @@ core::ToolpathSegment Parser::baseSegment(core::SegmentType seg_type, size_t lin
     seg.spindle_rpm     = spindle_rpm;
     seg.spindle_s_set   = spindle_s_set;
     seg.workspace_index = current_wcs;
+    for (size_t a = 0; a < 4; ++a) seg.axis_frames = static_cast<uint16_t>(seg.axis_frames | (axis_frame[a] << (4 * a)));
+    if (current_wcs == core::kActiveWorkspace) result.uses_active_workspace = true;
     seg.tlo_tool        = tlo_tool;
     seg.exact_stop      = exact_stop;
     seg.corner_tolerance_mm = corner_tolerance_mm;
@@ -318,13 +353,67 @@ void Parser::releaseHeld(uint8_t axes) {
     if ((held_axes & axes) == 0) return;
     held_axes = static_cast<uint8_t>(held_axes & ~axes);
     held_target = core::kNoMachineTarget;
+    if (axes & 0x04U) {
+        held_z_frame = core::kAxisInProgram;
+        held_z_floors.clear();
+    }
+}
+
+// Z stays at `mm` in `frame`, but not below any of the floors, nor below the R plane of the cycle on this line
+void Parser::holdHeight(uint8_t frame, double mm, Floors floors) {
+    const auto here = std::find_if(floors.begin(), floors.end(), [&](const auto& fl) { return fl.frame == heightFrame(); });
+    if (here == floors.end()) {
+        floors.push_back({canned_r_mm, heightFrame()});
+    } else {
+        here->mm = std::max(here->mm, canned_r_mm);
+    }
+    held_axes |= 0x04U;
+    held_mm[2]    = mm;
+    held_z_frame  = frame;
+    held_z_floors = std::move(floors);
+    held_target   = core::kNoMachineTarget;
+    axis_frame[2] = g92_frame[2];
+}
+
+// An axis at a machine coordinate that goes on by a distance: cur_pos is the machine coordinate less the parse offset
+void Parser::releaseToMachine(size_t axis) {
+    const uint8_t bit = static_cast<uint8_t>(1U << axis);
+    if (!(held_axes & bit) || (axis == 2 && (held_z_frame != core::kAxisInProgram || !held_z_floors.empty()))) return;
+    releaseHeld(bit);
+    axis_frame[axis] = core::kAxisFromMachine;
+}
+
+// G54 ... G59 moves nothing: until an axis is named again it stays where the last one put it
+void Parser::selectWorkspace(uint8_t index) {
+    if (index == current_wcs) return;
+    for (size_t a = 0; a < 4; ++a) {
+        if (axis_frame[a] == core::kAxisInProgram) {
+            axis_frame[a] = static_cast<uint8_t>(core::kAxisInWorkspace + current_wcs);
+        } else if (axis_frame[a] == core::kAxisInWorkspace + index) {
+            axis_frame[a] = core::kAxisInProgram; // Back in the one it was named in
+        }
+    }
+    current_wcs = index;
+}
+
+// The axis moves by a distance (G91, G92) from a place that is only known at the start
+void Parser::movedFromStart(size_t axis) {
+    if (axis_frame[axis] != core::kAxisFromStart) return;
+    result.start_relative_axes |= static_cast<uint8_t>(1U << axis);
+    if (warned_from_start) return;
+    warned_from_start = true;
+    addWarning(line_idx, std::string("The program counts from where the tool stands at Cycle Start (") + (is_g92 ? "G92" : "G91") +
+                             " before " + "XYZA"[axis] + " was given a position). The drawing shows it from zero.");
 }
 
 uint32_t Parser::heldTarget() {
     if (held_axes == 0) return core::kNoMachineTarget;
     if (held_target == core::kNoMachineTarget) {
         held_target = static_cast<uint32_t>(result.machine_targets.size());
-        result.machine_targets.push_back(core::MachineTarget{held_mm, held_axes});
+        core::MachineTarget t{held_mm, held_axes};
+        t.z_frame    = held_z_frame;
+        t.z_floors   = held_z_floors;
+        result.machine_targets.push_back(t);
     }
     return held_target;
 }
@@ -333,19 +422,43 @@ uint32_t Parser::heldTarget() {
 // increment from where the machine move left it.
 void Parser::emitBlockMove(core::SegmentType seg_type) {
     uint8_t released = 0;
+    bool frame_left = false;
+    // In a rotated frame a new X or Y moves both axes
+    const uint8_t named = (rot_active && (axes_given & 0x03U)) ? static_cast<uint8_t>(axes_given | 0x03U) : axes_given;
+    if (rot_active && absolute_xyz && !warned_rotated) {
+        for (size_t a = 0; a < 2; ++a) {
+            if (!((named & ~axes_given) >> a & 1U) || (axis_frame[a] == g92_frame[a] && !(held_axes >> a & 1U))) continue;
+            warned_rotated = true;
+            addWarning(line_idx, std::string("With G68 this moves ") + "XY"[a] + " too, but the program has not said where " +
+                                     "XY"[a] + " is. Give X and Y in the first move after G68.");
+        }
+    }
+    if (!absolute_xyz && rot_active) {
+        for (size_t a = 0; a < 2; ++a) if ((named >> a) & 1U) releaseToMachine(a);
+    }
     for (size_t a = 0; a < 4; ++a) {
         const uint8_t bit = static_cast<uint8_t>(1U << a);
-        if (!(axes_given & bit) || !(held_axes & bit)) continue;
-        if (absolute_xyz || rot_active) {
-            released |= bit;
-        } else {
-            held_mm[a] += raw_axis[a];
-            held_target = core::kNoMachineTarget;
+        if (!(named & bit)) continue;
+        if (held_axes & bit) {
+            if (absolute_xyz) {
+                released |= bit;
+                axis_frame[a] = g92_frame[a];
+            } else {
+                held_mm[a] += raw_axis[a];
+                if (a == 2) for (auto& fl : held_z_floors) fl.mm += raw_axis[a];
+                held_target = core::kNoMachineTarget;
+            }
+        } else if (absolute_xyz) {
+            frame_left = frame_left || axis_frame[a] != g92_frame[a];
+            axis_frame[a] = g92_frame[a];
+        } else if (std::abs(target_pos[a] - cur_pos[a]) > 0.0) {
+            movedFromStart(a);
         }
     }
     releaseHeld(released);
-    // Kept even when zero length at parse time: from the machine position the move may be long when the job runs
-    emitLinearSegment(cur_pos, target_pos, seg_type, line_idx, feed_mm_min, released != 0);
+    // Kept even when zero length at parse time: from the machine position, or from where the tool stands at the start,
+    // the move may be long when the job runs
+    emitLinearSegment(cur_pos, target_pos, seg_type, line_idx, feed_mm_min, released != 0 || frame_left);
     cur_pos = target_pos;
 }
 
@@ -387,7 +500,13 @@ void Parser::emitMachineMove(const std::array<double, 4>& machine_target, uint8_
     seg.outputs_mask      = out_mask & ~(core::OutputBit::OUT1_TorchOrSpindle | core::OutputBit::OUT2_SpindleDir);
     // Axes held by an earlier machine move and not named here stay held: they are part of this target too
     for (size_t a = 0; a < 4; ++a) {
-        if ((machine_axes >> a) & 1U) held_mm[a] = machine_target[a];
+        if (!((machine_axes >> a) & 1U)) continue;
+        held_mm[a] = machine_target[a];
+        axis_frame[a] = g92_frame[a];
+    }
+    if (machine_axes & 0x04U) {
+        held_z_frame = core::kAxisInProgram;
+        held_z_floors.clear();
     }
     held_axes = static_cast<uint8_t>(held_axes | machine_axes);
     held_target = core::kNoMachineTarget;
@@ -401,7 +520,7 @@ void Parser::emitMachineMove(const std::array<double, 4>& machine_target, uint8_
 }
 
 void Parser::axisWord(size_t a, double v) {
-    raw_axis[a] = v * unit_scale;
+    raw_axis[a] = a == 3 ? v : v * unit_scale; // A is in degrees
     target_pos[a] = absolute_xyz ? (raw_axis[a] + g92_shift[a]) : (target_pos[a] + raw_axis[a]);
     axes_given |= static_cast<uint8_t>(1U << a);
     has_xyz = true;
@@ -492,6 +611,10 @@ void Parser::readModalWords() {
                 case 830: // G83 Deep Peck Drill
                     active_g_motion = gx10 / 10;
                     canned_init_z   = cur_pos[2];
+                    canned_init_held  = heightUnknown();
+                    canned_init_frame = (held_axes & 0x04U) ? held_z_frame : axis_frame[2];
+                    canned_init_mm    = (held_axes & 0x04U) ? held_mm[2] : cur_pos[2];
+                    canned_init_floors = held_z_floors;
                     motion_word_on_line = true;
                     break;
                 case 800: // G80 Cancel Canned Cycle
@@ -518,7 +641,7 @@ void Parser::readModalWords() {
                 case 570:
                 case 580:
                 case 590:
-                    current_wcs = static_cast<uint8_t>((gx10 - 540) / 10);
+                    selectWorkspace(static_cast<uint8_t>((gx10 - 540) / 10));
                     break;
                 case 430: { // G43 H<n> Tool Length Offset (no H word: the tool in the spindle)
                     const int h = (h_word >= 0) ? h_word : static_cast<int>(current_tool);
@@ -704,12 +827,14 @@ void Parser::emitToolChange() {
     // Emit M6 ToolChange segment if M6/M06 was present on this line
     if (is_tool_change) {
         current_tool = selected_tool;
+        if (result.tool_change_count == 0) result.first_tool_change = result.segments.size();
         ++result.tool_change_count;
 
         core::ToolpathSegment tc_seg = baseSegment(core::SegmentType::ToolChange, line_idx);
         tc_seg.torch_active  = false;
         tc_seg.outputs_mask  = out_mask & ~(core::OutputBit::OUT1_TorchOrSpindle | core::OutputBit::OUT2_SpindleDir);
         tc_seg.tool_number   = current_tool;
+        tc_seg.machine_target = heldTarget();
         // The description is looked up by tool number when the tool change runs (ParseResult::tool_descriptions)
         if (!result.tool_descriptions.count(current_tool) && !line_comment.empty()) {
             result.tool_descriptions[current_tool] = line_comment;
@@ -758,7 +883,10 @@ bool Parser::readAxisWords() {
         rot_cos = std::cos(rot_deg * kPi / 180.0);
         rot_sin = std::sin(rot_deg * kPi / 180.0);
         // No motion on this block, but an M0 / M30 on it still counts
-        if (is_program_stop) result.segments.push_back(baseSegment(core::SegmentType::ProgramStop, line_idx));
+        if (is_program_stop) {
+            result.segments.push_back(baseSegment(core::SegmentType::ProgramStop, line_idx));
+            result.segments.back().machine_target = heldTarget();
+        }
         if (ends_program) program_ended = true;
         return true;
     }
@@ -812,6 +940,7 @@ bool Parser::handleCoordinateCommands() {
     // G92.1 / G92.2: cancel coordinate offsets
     if (is_g92_clear) {
         g92_shift = {0.0, 0.0, 0.0, 0.0};
+        g92_frame.fill(core::kAxisInProgram);
     }
 
     // G92: make the current position read as the given coordinates (no motion)
@@ -825,7 +954,13 @@ bool Parser::handleCoordinateCommands() {
         }
         for (size_t a = 0; a < 4; ++a) {
             if ((axes_given >> a) & 1U) {
+                if (a == 2 && !held_z_floors.empty()) {
+                    addError(line_idx, "G92 Z: the program has not said how high Z is after the drilling cycle. Move Z first");
+                }
                 g92_shift[a] = cur_pos[a] - raw_axis[a];
+                const bool machine = ((held_axes >> a) & 1U) != 0;
+                g92_frame[a] = machine ? core::kAxisFromMachine : axis_frame[a];
+                movedFromStart(a);
             }
         }
         return true;
@@ -870,6 +1005,7 @@ void Parser::handleDwell() {
             addError(line_idx, "G4 requires a P word");
         } else {
             core::ToolpathSegment seg = baseSegment(core::SegmentType::Dwell, line_idx);
+            seg.machine_target = heldTarget();
             seg.dwell_seconds = options.dwell_p_milliseconds ? (dwell_p / 1000.0) : dwell_p;
             if (seg.dwell_seconds > 60.0) {
                 addWarning(line_idx, "Dwell longer than 60 s - check the G4 P unit setting (seconds vs. milliseconds)");
@@ -899,21 +1035,43 @@ bool Parser::emitCannedCycle() {
     const double drill_z   = canned_z_mm;
     const double retract_z = canned_return_r ? canned_r_mm : std::max(canned_init_z, canned_r_mm);
 
-    // Z held at a machine coordinate (after G53 / G28): its work height is not known here. The XY move stays at
-    // that height, then Z goes to the R plane.
-    const bool z_held = (held_axes & 0x04U) != 0;
-    releaseHeld(static_cast<uint8_t>(axes_given & ~0x04U));
+    const double peck  = std::max(0.2, canned_q_mm);
+    const double pecks = std::ceil((canned_r_mm - drill_z) / peck);
+    if ((active_g_motion == 83 || active_g_motion == 73) && pecks > kMaxPecks) {
+        addError(line_idx, "This hole would take " + std::to_string(static_cast<long long>(pecks)) + " pecks. Check Z, R and Q");
+        return true;
+    }
 
-    // If below the R-plane, rapid up to R first so the XY move cannot drag through the part
-    if (!z_held && cur_pos[2] < canned_r_mm) {
+    // Below the R plane: rapid up to R first so the XY move cannot drag through the part. The work height of Z is not
+    // always known here (after G53 / G28, or before the program has named Z): then the run decides (MachineTarget::z_floors),
+    // the XY move stays at that height, and Z goes to the R plane.
+    const bool z_held = heightUnknown();
+    if (z_held) {
+        const bool held = (held_axes & 0x04U) != 0;
+        const bool high_enough = std::any_of(held_z_floors.begin(), held_z_floors.end(), [&](const auto& fl) {
+            return fl.frame == heightFrame() && fl.mm >= canned_r_mm;
+        });
+        if (!high_enough) {
+            holdHeight(held ? held_z_frame : axis_frame[2], held ? held_mm[2] : cur_pos[2], held_z_floors);
+            emitLinearSegment(cur_pos, cur_pos, core::SegmentType::RapidMove, line_idx, feed_mm_min, true);
+        }
+    } else if (cur_pos[2] < canned_r_mm) {
         std::array<double, 4> up_pos = {cur_pos[0], cur_pos[1], canned_r_mm, cur_pos[3]};
         emitLinearSegment(cur_pos, up_pos, core::SegmentType::RapidMove, line_idx, feed_mm_min);
         cur_pos = up_pos;
     }
 
+    bool xy_left = (held_axes & axes_given & ~0x04U) != 0;
+    releaseHeld(static_cast<uint8_t>(axes_given & ~0x04U));
+    for (size_t a = 0; a < 4; ++a) {
+        if (a == 2 || !((axes_given >> a) & 1U) || axis_frame[a] == g92_frame[a]) continue;
+        axis_frame[a] = g92_frame[a];
+        xy_left = true;
+    }
+
     // Rapid in XY to hole coordinates at current Z
     std::array<double, 4> xy_pos = {target_pos[0], target_pos[1], cur_pos[2], target_pos[3]};
-    emitLinearSegment(cur_pos, xy_pos, core::SegmentType::RapidMove, line_idx, feed_mm_min);
+    emitLinearSegment(cur_pos, xy_pos, core::SegmentType::RapidMove, line_idx, feed_mm_min, xy_left);
     cur_pos = xy_pos;
 
     // Rapid Z to R-plane if above R-plane
@@ -931,7 +1089,6 @@ bool Parser::emitCannedCycle() {
     // Plunge or Peck to drill_z
     if ((active_g_motion == 83 || active_g_motion == 73) && canned_q_mm > 0.05 && drill_z < cur_pos[2]) {
         double z_curr = cur_pos[2];
-        const double peck = std::max(0.2, canned_q_mm);
         while (z_curr > drill_z + 1e-4) {
             double next_z = std::max(drill_z, z_curr - peck);
             std::array<double, 4> plunge_pt = {cur_pos[0], cur_pos[1], next_z, cur_pos[3]};
@@ -962,13 +1119,16 @@ bool Parser::emitCannedCycle() {
     // Optional G82 dwell at bottom
     if (active_g_motion == 82 && canned_dwell_p > 0.0) {
         core::ToolpathSegment dseg = baseSegment(core::SegmentType::Dwell, line_idx);
+        dseg.machine_target = heldTarget();
         dseg.dwell_seconds = options.dwell_p_milliseconds ? (canned_dwell_p / 1000.0) : canned_dwell_p;
         result.segments.push_back(dseg);
     }
 
     // Retract Z to retract_z (G98 initial Z or G99 R-plane)
     std::array<double, 4> ret_pt = {cur_pos[0], cur_pos[1], retract_z, cur_pos[3]};
-    emitLinearSegment(cur_pos, ret_pt, core::SegmentType::RapidMove, line_idx, feed_mm_min);
+    const bool to_unknown = !canned_return_r && canned_init_held;
+    if (to_unknown) holdHeight(canned_init_frame, canned_init_mm, canned_init_floors);
+    emitLinearSegment(cur_pos, ret_pt, core::SegmentType::RapidMove, line_idx, feed_mm_min, to_unknown);
     cur_pos = ret_pt;
     return false;
 }
@@ -986,9 +1146,34 @@ void Parser::emitArc() {
         off_u = arc_j; off_v = arc_k;
     }
 
-    // The arc is drawn in work coordinates: its plane axes (and the helix axis and A when named) leave a held
-    // machine position; a held helix axis that is not named stays where it is
-    releaseHeld(static_cast<uint8_t>((1U << u_ax) | (1U << v_ax) | (axes_given & ((1U << w_ax) | 0x08U))));
+    // The arc is drawn in work coordinates. An axis whose place there is only known at run time (at a machine coordinate,
+    // or not named yet) moves from that place by a distance (G91, or not named at all). Given a position, the arc is
+    // drawn from where the program took the axis to be
+    bool z_held_along = false; // Z moves by a distance from a height it is held at (MachineTarget::z_floors)
+    for (const size_t a : {u_ax, v_ax, w_ax, size_t{3}}) {
+        const uint8_t bit   = static_cast<uint8_t>(1U << a);
+        const bool in_plane = a == u_ax || a == v_ax;
+        const bool named    = (axes_given & bit) != 0;
+        const bool position = absolute_xyz ? named || (in_plane && rot_active) || (in_plane && has_ijk && !ij_incremental)
+                                           : in_plane && has_ijk && !ij_incremental;
+        if (!position) {
+            if (in_plane || named) {
+                releaseToMachine(a);
+                z_held_along = z_held_along || (a == 2 && (held_axes & bit) != 0);
+            }
+            if (std::abs(target_pos[a] - cur_pos[a]) > 0.0) movedFromStart(a);
+            continue;
+        }
+        const bool held = (held_axes & bit) != 0;
+        releaseHeld(bit);
+        if (axis_frame[a] == g92_frame[a] && !held) continue;
+        if (!warned_arc_start && (in_plane || a == w_ax)) {
+            warned_arc_start = true;
+            addWarning(line_idx, std::string("The program has not said where this arc starts in ") + "XYZA"[a] +
+                                     ". It is run as drawn. Go to its start point with G0 first.");
+        }
+        axis_frame[a] = g92_frame[a];
+    }
 
     // In G18 (XZ), standard G2/G3 CW/CCW around +Y flips the 2D (X,Z) angle orientation
     bool cw = (active_g_motion == 2);
@@ -1072,8 +1257,7 @@ void Parser::emitArc() {
         const double max_chord = std::max(0.02, std::min(std::max(0.05, arc_chord_tolerance_mm),
                                                           2.0 * std::sqrt(2.0 * r * kArcSagittaMm)));
         double arc_len = std::abs(sweep) * r;
-        int steps = std::max(4, static_cast<int>(std::ceil(arc_len / max_chord)));
-        steps = std::min(steps, 20000);
+        const int steps = static_cast<int>(std::clamp(std::ceil(arc_len / max_chord), 4.0, 20000.0));
 
         std::array<double, 4> prev_pt = cur_pos;
         ArcInfo arc_rec;
@@ -1108,6 +1292,11 @@ void Parser::emitArc() {
             seg.length_mm     = calcDist4D(prev_pt, next_pt);
             seg.exact_stop    = exact_stop && (s == steps); // G61: stop at the end of the arc, not at its chords
             seg.arc_index     = arc_idx;
+            if (z_held_along) {
+                held_mm[2] += next_pt[2] - prev_pt[2];
+                for (auto& fl : held_z_floors) fl.mm += next_pt[2] - prev_pt[2];
+                held_target = core::kNoMachineTarget;
+            }
             seg.machine_target = heldTarget();
 
             result.total_cut_length_mm += seg.length_mm;
@@ -1151,6 +1340,7 @@ void Parser::endBlock() {
     // Program stop / end markers come after any motion on the same block
     if (is_program_stop) {
         core::ToolpathSegment stop_seg = baseSegment(core::SegmentType::ProgramStop, line_idx);
+        stop_seg.machine_target = heldTarget();
         result.segments.push_back(stop_seg);
     }
     if (ends_program) {

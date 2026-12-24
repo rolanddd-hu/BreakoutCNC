@@ -319,6 +319,8 @@ void MachineController::reparseLoadedProgramIfNeeded(bool wait) {
         text = program_text_;
         opts.dwell_p_milliseconds = config_.dwell_p_milliseconds;
         opts.tool_length_mode     = config_.tool_table.mode;
+        opts.initial_workspace    = kActiveWorkspace;
+        opts.start_unknown        = true;
         work_offset = telemetry_.work_offset_mm;
         warp = telemetry_.surface_compensation_active && surface_height_map_.is_valid;
         map = surface_height_map_;

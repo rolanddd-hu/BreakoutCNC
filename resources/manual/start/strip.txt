@@ -21,7 +21,7 @@ image: start_strip.png
 - On a real machine the inputs only show their state. Use them to test your switches: press one by hand and watch the strip.
 - In a narrow window only the pin numbers are shown. Inputs that are in use are blue.
 
-note: GRBL-family boards show their own terminals here: the limit switches, probe, door, feed hold, cycle start and reset. Their functions are fixed by the board.
+note: GRBL-family boards show their own terminals here: the limit switches, probe, door, feed hold, cycle start and reset. Their functions are fixed by the board. Terminals that do not fit in a narrow window are behind a button such as **+2**: hover over it.
 
 warning: Switching an output starts what is connected to it, for example the spindle or the torch. Keep clear of the tool.
 
