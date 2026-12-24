@@ -311,7 +311,9 @@ void MachineController::workerLoop() {
 
         // Read the newest board status WITHOUT holding the controller lock (board reads can block for a few ms)
         board::BoardStatus rep{};
+        const auto asked_at = Clock::now();
         const bool got_any = board_->isOpen() && board_->readStatus(rep, 2);
+        rep.asked_at = asked_at;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);

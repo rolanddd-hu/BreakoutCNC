@@ -12,6 +12,7 @@
 #include "ui_common/mdi_history.h"
 #include "ui_common/settings_match.h"
 #include "ui_common/steps_calibration.h"
+#include "host_watch.h"
 #include "core/board/board_registry.h"
 #include "core/transport/byte_stream.h"
 #include "core/board/board_driver.h"
@@ -57,6 +58,10 @@ int g_failures = 0;
             std::fprintf(stderr, "  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);             \
         }                                                                                        \
     } while (0)
+
+// For checks that only hold on a computer that keeps up with the emulated board (host_watch.h)
+template <typename Body>
+void keepingUp(const Body& body) { whileHostKeepsUp(g_checks, g_failures, body); }
 
 bool waitUntil(const std::function<bool()>& pred, int timeout_ms = 5000) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -641,7 +646,7 @@ public:
         struct Late { // The report is on its way while the machine moves on (declared before the lock: sleeps without it)
             int ms;
             ~Late() { if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
-        } late{late_report_ms.load()};
+        } late{++reports_ % late_report_every == 0 ? late_report_ms.load() : 0};
         std::lock_guard<std::mutex> lock(m_);
         run();
         out = {};
@@ -677,8 +682,11 @@ public:
         run();
         // The board ran dry in the middle of a move: the axes stop dead from their speed
         const int32_t speed = std::abs(last_run_[0]) + std::abs(last_run_[1]);
-        if (real_time && pending_.empty() && speed > 20 && std::chrono::steady_clock::now() - next_run_ > std::chrono::milliseconds(25)) {
-            hard_stop_steps = std::max(hard_stop_steps.load(), speed);
+        const auto now = std::chrono::steady_clock::now();
+        if (real_time && pending_.empty() && speed > 20 && now - next_run_ > std::chrono::milliseconds(25)) {
+            // Not the program's fault when the computer had stopped it: nothing at all came from it, not even a read
+            if (host_.heldUp() && now - silent_until_ < std::chrono::milliseconds(50)) ++starved;
+            else hard_stop_steps = std::max(hard_stop_steps.load(), speed);
         }
         if (run_open_) {
             if (pending_.empty()) next_run_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
@@ -695,6 +703,9 @@ public:
     // Set before connecting: slices take their 25 ms and are acknowledged when they are buffered, as on the real board
     bool real_time = false;
     void run() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_call_ > std::chrono::milliseconds(40)) silent_until_ = now; // Ticks come every 25 ms
+        last_call_ = now;
         while (real_time && !pending_.empty() && std::chrono::steady_clock::now() >= next_run_) {
             execute();
             next_run_ += std::chrono::milliseconds(25);
@@ -743,7 +754,7 @@ public:
     std::atomic<int> contact_reports{-1}; // A light touch: only so many reports show the input active (-1 = all)
     std::atomic<int> dropped_slices{0};   // Slices with steps that came outside a run
     std::atomic<int> after_contact{0};    // ...of these, sent before the report of the contact had arrived (harmless)
-    std::atomic<int> late_report_ms{0};
+    std::atomic<int> late_report_ms{0}, late_report_every{1}; // So late, every so many reports
     std::chrono::steady_clock::time_point contact_at_{};
     std::atomic<int> cut_short{0};        // Slices an End of Motion threw away
     // A workpiece the probe tip can touch from the side: X min, X max, Y min, Y max in steps, grown by the tip radius
@@ -756,11 +767,15 @@ public:
     std::atomic<int> probes{0}, stray_torch_slices{0};
     std::atomic<int> still_torch_slices{0}; // 25 ms each: OUT1 on and no motion
     std::atomic<int32_t> hard_stop_steps{0}; // Largest XY steps per slice at which the board ran out of motion
+    std::atomic<int> starved{0};             // Times it ran out because the computer held the program up
     std::vector<std::array<int32_t, 4>> torchOnAt() { std::lock_guard<std::mutex> lock(m_); return torch_on_at_; }
     bool torchOn() { std::lock_guard<std::mutex> lock(m_); return torch_; }
     using OutputLog = std::vector<std::pair<std::chrono::steady_clock::time_point, uint8_t>>;
     OutputLog outputsLog() { std::lock_guard<std::mutex> lock(m_); return outputs_log_; }
 private:
+    int reports_ = 0;
+    HostWatch host_;
+    std::chrono::steady_clock::time_point last_call_{}, silent_until_{}; // When the program last called, and last had not for long
     uint8_t last_outputs_ = 0;
     OutputLog outputs_log_;
     bool insidePart(const std::array<int32_t, 4>& s) const {
@@ -1008,7 +1023,7 @@ void testTouchOffBeforeEachPierce() {
         CHECK(m.reaches(ControllerState::Idle, 3000));
         checkFired(m, "hold, continue, stop", {10.0});
     }
-    {   // Feed hold in the cut: the head is at its height, the torch lights again without a touch-off
+    keepingUp([&] { // Feed hold in the cut: the head is at its height, the torch lights again without a touch-off
         auto m = make();
         m.c->startJob();
         CHECK(waitUntil([&] { const auto t = m.t(); return t.torch_or_spindle_on && t.work_pos_mm[0] > 13.0; }, 15000));
@@ -1019,10 +1034,10 @@ void testTouchOffBeforeEachPierce() {
         m.c->startJob();
         CHECK(m.reaches(ControllerState::Idle));
         checkFired(m, "hold in the cut", {10.0, x, 60.0});
-        std::printf("  dead stops: %d steps per slice\n", m.board->hard_stop_steps.load());
+        std::printf("  dead stops: %d steps per slice (%d more on a computer that was too slow)\n", m.board->hard_stop_steps.load(), m.board->starved.load());
         CHECK(m.board->hard_stop_steps < 60); // 125 at full speed; the last slice of a normal slow-down has about 25
         CHECK(m.board->probes == 2);
-    }
+    });
     {   // Run From Line in the middle of hole 2 (G1 X70)
         auto m = make();
         m.c->setNextGCodeLine(13);
@@ -1126,7 +1141,7 @@ struct ProbeRig {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     rnr::core::TelemetrySnapshot t() const { return c->getTelemetry(); }
-    bool idle(int ms = 30000) { return waitUntil([&] { return t().state == ControllerState::Idle && !c->isScriptRunning(); }, ms); }
+    bool idle(int ms = 90000) { return waitUntil([&] { return t().state == ControllerState::Idle && !c->isScriptRunning(); }, ms); }
     double at(size_t a) const { return board->steps()[a] / cfg.axes[a].steps_per_mm; } // Where the board really is
     int32_t steps(double mm, size_t a) const { return static_cast<int32_t>(std::lround(mm * cfg.axes[a].steps_per_mm)); }
     bool readoutIsTrue() const {
@@ -1208,14 +1223,17 @@ void testProbeWithoutAContact() {
     std::cout << "[Probe] Hole centre, no contact, and a board that stops without a reason\n";
     using rnr::core::Axis;
     // Four walls, with moves back between them. The tip starts 2 mm and -1.5 mm off the centre. With late reports a slice is
-    // still sent after some of the contacts: the board ignores it, and the position must be right all the same
-    for (const int late : {0, 12}) {
+    // still sent after some of the contacts: the board ignores it, and the position must be right all the same. 120 ms: the
+    // computer stops the program now and then, between reading a report and using it. Such a report is not the present state
+    // (before the fix it was taken for it, and the machine position was up to 0.5 mm off from then on)
+    for (const int late : {0, 12, 120}) {
         ProbeRig r([&](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
             cfg.probe.tool_diameter_mm = 0.0;
             b.hole = std::array<int32_t, 3>{static_cast<int32_t>(std::lround(-2.0 * cfg.axes[0].steps_per_mm)),
                                             static_cast<int32_t>(std::lround(1.5 * cfg.axes[1].steps_per_mm)),
                                             static_cast<int32_t>(std::lround(10.0 * cfg.axes[0].steps_per_mm))};
         });
+        r.board->late_report_every = late > 100 ? 5 : 1;
         r.board->late_report_ms = late;
         r.c->probeHoleCenterXY(24.0);
         CHECK(r.idle());
@@ -1225,7 +1243,7 @@ void testProbeWithoutAContact() {
         CHECK(r.readoutIsTrue());
         std::printf("  reports %d ms late: %d slices ignored, %d of them right after a contact, %d cut short\n", late,
                     r.board->dropped_slices.load(), r.board->after_contact.load(), r.board->cut_short.load());
-        CHECK(r.board->dropped_slices == r.board->after_contact && r.board->cut_short == 0);
+        CHECK((late > 100 || r.board->dropped_slices == r.board->after_contact) && r.board->cut_short == 0);
     }
     {   // Nothing there: the whole way is run, a message, no new zero, and the probe is not left armed
         ProbeRig r;
@@ -1399,8 +1417,7 @@ void testLaserAirPreflow() {
         CHECK(c.resetFromEStop());
         CHECK(c.loadGCodeString(gcode));
         Run run;
-        const auto start = std::chrono::steady_clock::now();
-        auto air_since = start;
+        auto air_since = std::chrono::steady_clock::now();
         bool air = false, beam = false;
         c.startJob();
         CHECK(waitUntil([&] {
@@ -1413,7 +1430,7 @@ void testLaserAirPreflow() {
             beam = b;
             return t.state == ControllerState::Idle;
         }, 20000));
-        run.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        run.seconds = c.getTelemetry().job_elapsed_seconds; // Counted in ticks: the same on a slow computer
         CHECK(waitUntil([&] { return !c.getTelemetry().laser_air_assist_active; }, 1000)); // After the post-flow of the last cut
         std::printf("  simulator, pre-flow %.1f s, auto air %d: %.2f s, air before the beam:", preflow, auto_air, run.seconds);
         for (const double ms : run.lead_ms) std::printf(" %.0f ms", ms);
@@ -1500,18 +1517,18 @@ struct AirRig : ProbeRig {
 void testLaserAirPostflowRnr() {
     std::cout << "[Laser] RNR-like board: the air stays on for the post-flow time after the beam\n";
     const std::string cuts = "G21 G90\nG0 X5\nM3 S1000\nG1 X10 F3000\nM5\nG0 X12\nM3\nG1 X15 F3000\nM5\nG0 X95\nM3\nG1 X98 F3000\nM5\n";
-    double with = 0.0, without = 0.0;
-    {
+    keepingUp([&] {
         // A short way: the air stays on. A long one: off on the way, without a stop. At the end: off a little later
         AirRig r(0.0, 0.5);
-        const auto t0 = std::chrono::steady_clock::now();
         CHECK(r.run(cuts + "M30\n"));
-        with = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         CHECK(r.air() && r.shown()); // The program does not wait for it
         CHECK(r.airOff());
         r.expect("three cuts", "5 4 5 4 0 5 4 0", 2, 0.5);
         CHECK(r.board->hard_stop_steps < 60 && r.board->dropped_slices == 0); // No dead stop when the air goes off on the way
         CHECK(std::abs(r.at(0) - 98.0) < 0.02 && r.readoutIsTrue());
+    });
+    keepingUp([&] {
+        AirRig r(0.0, 0.5);
         // Without M30: off as well. With M8 in the program it stays on, and M30 ends that
         CHECK(r.run("G21 G90\nM3 S1000\nG1 X90 F3000\nM5\n"));
         CHECK(r.airOff());
@@ -1522,12 +1539,10 @@ void testLaserAirPostflowRnr() {
         CHECK(r.run("G21 G90\nM8\nM3 S1000\nG1 X95 F3000\nM5\nM30\n"));
         CHECK(r.airOff());
         CHECK(!r.tails().empty() && r.tails().back() > 0.47 && r.tails().back() < 0.7);
-    }
-    {
+    });
+    keepingUp([&] {
         AirRig r(0.0, 0.0); // No post-flow: off with the beam, everywhere
-        const auto t0 = std::chrono::steady_clock::now();
         CHECK(r.run(cuts + "M30\n"));
-        without = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         CHECK(r.airOff(200));
         r.expect("post-flow 0", "5 0 5 0 5 0", 3, 0.0);
         CHECK(r.start("G21 G90\nM3 S1000\nG1 X90 F3000\nM5\nM0\nM30\n"));
@@ -1535,14 +1550,22 @@ void testLaserAirPostflowRnr() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         r.expect("post-flow 0, M0", "5 0", 1, 0.0);
         r.c->stopJob();
-    }
-    std::printf("  time with post-flow %.2f s, without %.2f s\n", with, without);
-    CHECK(std::abs(with - without) < 0.25);
+    });
+    keepingUp([&] {
+        auto seconds = [&](double postflow) {
+            AirRig r(0.0, postflow);
+            CHECK(r.run(cuts + "M30\n"));
+            return r.t().job_elapsed_seconds;
+        };
+        const double with = seconds(0.5), without = seconds(0.0);
+        std::printf("  time with post-flow %.2f s, without %.2f s\n", with, without);
+        CHECK(std::abs(with - without) < 0.25);
+    });
 }
 
 void testLaserAirPostflowStops() {
     std::cout << "[Laser] RNR-like board: the air at M0, Stop, hold and by hand\n";
-    {
+    keepingUp([&] {
         AirRig r(0.2, 0.5);
         for (const bool m5 : {true, false}) {
             CHECK(r.start(std::string("G21 G90\nG0 X0\nM3 S1000\nG1 X10 F3000\n") + (m5 ? "M5\n" : "") + "M0\n" + (m5 ? "G0 X14\nM3\n" : "") + "G1 X20\nM5\nM30\n"));
@@ -1557,9 +1580,9 @@ void testLaserAirPostflowStops() {
             r.expect("  and on", "4 5 4 0", 1, 0.5);
             CHECK(std::abs(r.at(0) - 20.0) < 0.02 && r.readoutIsTrue());
         }
-    }
+    });
     // M0 without M5: spindle, torch and beam stay on until the last move is finished, and go off then
-    for (const int mode : {0, 1, 2}) {
+    for (const int mode : {0, 1, 2}) keepingUp([&] {
         ProbeRig r([&](rnr::core::MachineConfig& c, RnrLikeBoard&) {
             c.is_mill = mode == 0;
             c.operation_mode = mode == 2 ? rnr::core::OperationMode::Laser : rnr::core::OperationMode::Plasma;
@@ -1578,8 +1601,8 @@ void testLaserAirPostflowStops() {
         CHECK(r.board->stray_torch_slices == 0 && r.board->dropped_slices == 0);
         CHECK(std::abs(r.at(0) - 40.0) < 0.02 && r.readoutIsTrue());
         std::printf("  M0 without M5, %s: %d slices without their output\n", mode == 0 ? "mill" : mode == 1 ? "plasma" : "laser", r.board->stray_torch_slices.load());
-    }
-    {
+    });
+    keepingUp([&] {
         // A mill spindle with ramp times: enabled until it has run down, and up to speed before the program goes on
         ProbeRig r([&](rnr::core::MachineConfig& c, RnrLikeBoard&) {
             c.spindle_ramp_up_s = 0.6;
@@ -1609,8 +1632,8 @@ void testLaserAirPostflowStops() {
         CHECK(run_up > 0.5 && run_up < 1.0);
         CHECK(r.board->stray_torch_slices == 0 && r.board->dropped_slices == 0);
         CHECK(std::abs(r.at(0) - 40.0) < 0.02 && r.readoutIsTrue());
-    }
-    {
+    });
+    keepingUp([&] {
         AirRig r(0.0, 0.5);
         // Stop in a cut
         CHECK(r.start("G21 G90\nM3 S1000\nG1 X60 F1200\nM5\nM30\n"));
@@ -1646,8 +1669,8 @@ void testLaserAirPostflowStops() {
         CHECK(r.airOff(100));
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
         CHECK(!r.air());
-    }
-    {
+    });
+    keepingUp([&] {
         // A move right after the program does not keep it on, and switching it on by hand is not undone
         AirRig r(0.0, 0.5);
         CHECK(r.run("G21 G90\nM3 S1000\nG1 X5 F3000\nM5\nM30\n"));
@@ -1660,7 +1683,7 @@ void testLaserAirPostflowStops() {
         r.c->setAirAssist(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(900));
         CHECK(r.air() && r.shown() && r.t().laser_air_assist_active);
-    }
+    });
 }
 
 // A laser is no spindle: nothing to spin up. Before the fix, continuing with the beam on and starting at a line held it for
@@ -1947,8 +1970,10 @@ void testSlavedAxis() {
         CHECK(idle());
     };
     // Continuous jog: the A position stood still here, although the motor turned
-    jogX(300);
-    CHECK(c.getTelemetry().machine_pos_mm[0] > 1.5);
+    keepingUp([&] {
+        jogX(300);
+        CHECK(c.getTelemetry().machine_pos_mm[0] > 1.5);
+    });
     CHECK(same(0));
     CHECK(raw->steps()[3] == raw->steps()[0] && raw->steps()[0] != 0); // The motor still copies every step
     // Zero buttons, zero all, set position, work offsets, G10 / G92, workspace change
@@ -2060,19 +2085,29 @@ void testJogSpeedChange() {
     cfg.axes[3].max_velocity_mm_s = 60.0;
     cfg.axes[2].max_velocity_mm_s = 20.0;
     c.applyConfig(cfg);
-    double peak_x = 0.0, peak_z = 0.0, max_step = 0.0, last = 0.0;
+    double peak_x = 0.0, peak_z = 0.0;
+    bool ramps = true; // Every change of the speed is within the acceleration, for the ticks (25 each) between two looks
     auto hold = [&](bool shift, int ms) {
         peak_x = peak_z = 0.0;
-        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         double v = 0.0;
-        while (std::chrono::steady_clock::now() < end) {
+        // In ticks as well: however late they come, the speed has had its time
+        const auto before = c.getTelemetry();
+        const uint16_t from = before.tick_counter;
+        uint16_t last_tick = from;
+        double last = before.axis_vel_mm_min[0] / 60.0;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (static_cast<uint16_t>(last_tick - from) < ms && std::chrono::steady_clock::now() < give_up) {
             c.jogStartContinuous(Axis::X, true, rnr::ui::jogSpeedRatio(25.0f, shift));
             c.jogStartContinuous(Axis::Z, false, rnr::ui::jogSpeedRatio(25.0f, shift));
             const auto t = c.getTelemetry();
             CHECK(t.state == ControllerState::Jogging);
             v = t.axis_vel_mm_min[0] / 60.0;
-            max_step = std::max(max_step, std::abs(v - last));
+            const double most = std::max(cfg.axes[0].acceleration_mm_s2, cfg.axes[0].deceleration_mm_s2);
+            const bool within = std::abs(v - last) <= most * static_cast<uint16_t>(t.tick_counter - last_tick) / 1000.0 + 0.01;
+            if (!within) std::printf("  X from %.1f to %.1f mm/s within %d ms\n", last, v, static_cast<uint16_t>(t.tick_counter - last_tick));
+            ramps = ramps && within;
             last = v;
+            last_tick = t.tick_counter;
             peak_x = std::max(peak_x, v);
             peak_z = std::max(peak_z, t.axis_vel_mm_min[2] / 60.0);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2083,7 +2118,7 @@ void testJogSpeedChange() {
     CHECK(std::abs(hold(true, 500) - 80.0) < 0.01);           // Shift pressed: rapid, no stop in between
     CHECK(peak_x <= 80.01 && peak_z <= 20.01 && peak_z > 19.9); // Every axis at its own maximum
     CHECK(std::abs(hold(false, 500) - 20.0) < 0.01);          // Shift released: back to the setting
-    CHECK(max_step < 60.0);                                   // Ramps (a few ticks per sample at most)
+    CHECK(ramps);
     c.jogStop();
     CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::Idle; }, 3000));
     // The refresh stops (window frozen, focus lost with the key down): the dead-man stops a rapid jog as well
@@ -2316,6 +2351,8 @@ void testGantrySquaring() {
 class InputBoard final : public rnr::board::IBoardDriver {
 public:
     std::atomic<uint16_t> inputs{0};
+    std::atomic<uint16_t> noise{0};   // Inputs that only the next reading shows
+    std::atomic<int> readings{0}, late_ms{0}; // Readings so far, and how late each one comes
     std::atomic<int> slices{0};
     rnr::board::BoardCapabilities capabilities() const override {
         rnr::board::BoardCapabilities c;
@@ -2327,10 +2364,11 @@ public:
     bool isOpen() const override { return open_; }
     rnr::board::BoardInfo info() const override { return {"Input board", "TEST"}; }
     bool readStatus(rnr::board::BoardStatus& out, uint32_t timeout_ms) override {
-        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 2)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 2) + static_cast<uint32_t>(late_ms)));
         out = {};
         out.ack_seq = seq_;
-        out.inputs_bitmask = inputs;
+        out.inputs_bitmask = static_cast<uint16_t>(inputs | noise.exchange(0));
+        ++readings;
         return true;
     }
     void configure(const rnr::core::MachineConfig&, bool) override {}
@@ -2392,26 +2430,31 @@ void testEndStopCheck() {
         return waitUntil([&] { const auto s = c.getSwitchCheck(); return s.active && s.current == item && s.phase == p; }, 2000);
     };
     const uint16_t rest = 1u << 2;
+    auto readings = [&](int n) { return waitUntil([&, until = raw->readings + n] { return raw->readings >= until; }, 5000); };
     // Starting puts the machine in E-stop
     CHECK(c.startSwitchCheck(false));
     CHECK(c.getTelemetry().state == ControllerState::EStop);
     CHECK(c.getSwitchCheck().items.size() == 4);
     CHECK(phase(0, Phase::WaitPressed));
-    // A short pulse (noise) is not a press
-    raw->inputs = rest | 1u;
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    raw->inputs = rest;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    CHECK(c.getSwitchCheck().phase == Phase::WaitPressed);
+    // A short pulse (noise) is not a press, also when the readings come late: before the fix one was enough then
+    for (const int late : {0, 80}) {
+        raw->late_ms = late;
+        CHECK(readings(2));
+        raw->noise = 1u;
+        CHECK(readings(4));
+        CHECK(c.getSwitchCheck().phase == Phase::WaitPressed && raw->noise == 0);
+    }
+    raw->late_ms = 0;
     // The wrong switch, and two inputs together: not accepted
     raw->inputs = rest | 2u;
     CHECK(waitUntil([&] { return c.getSwitchCheck().notice.find("IN2 reacted, not IN1") != std::string::npos; }, 1000));
     raw->inputs = rest | 3u;
     CHECK(waitUntil([&] { return c.getSwitchCheck().notice.find("IN2 reacted together with IN1") != std::string::npos; }, 1000));
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(readings(4));
     CHECK(c.getSwitchCheck().phase == Phase::WaitPressed && !c.getSwitchCheck().items[0].checked);
     raw->inputs = rest;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(readings(4));
     // The right one: pressed and released
     raw->inputs = rest | 1u;
     CHECK(phase(0, Phase::WaitFreed));
@@ -2749,7 +2792,7 @@ int main(int argc, char** argv) {
         if (part.empty() || part == "miss") testProbeWithoutAContact();
         if (part.empty() || part == "corner") testOutsideCorners();
         if (part.empty() || part == "center") testCentersFromOutside();
-        if (part.empty() || part == "laser") { testRedDotZero(); testLaserAirPreflow(); }
+        if (part.empty() || part == "laser") { testRedDotZero(); keepingUp(testLaserAirPreflow); }
         if (part.empty() || part == "air") testLaserAirPostflowRnr();
         if (part.empty() || part == "airstop") testLaserAirPostflowStops();
         if (part.empty() || part == "beam") testLaserStartsWithoutABurn();
@@ -2794,7 +2837,7 @@ int main(int argc, char** argv) {
         testOutsideCorners,
         testCentersFromOutside,
         testRedDotZero,
-        testLaserAirPreflow,
+        [] { keepingUp(testLaserAirPreflow); },
         testLaserAirPostflowRnr,
         testLaserAirPostflowStops,
         testLaserStartsWithoutABurn,

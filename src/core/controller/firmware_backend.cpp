@@ -401,6 +401,9 @@ void FirmwareBackend::fwTickLocked() {
     if (!mc_.fw_) return;
     const auto now = Clock::now();
     mc_.fw_->tick(now);
+    // A finished move can start the next probe move: the sensor counts as in the report that ended the move. The one before
+    // may still show the contact the move came from
+    mc_.telemetry_.probe_contact_active = mc_.fw_->feedback().probe_active;
     motion::PathEvent e;
     while (mc_.fw_ && mc_.fw_->pollEvent(e)) fwHandleEventLocked(e);
     if (!mc_.fw_) return;

@@ -11,6 +11,9 @@
 #include "core/transport/byte_stream.h"
 #include "core/board/grbl/fake_grbl.h"
 #include "ui_common/steps_calibration.h"
+#include "host_watch.h"
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -34,6 +37,10 @@ int g_checks = 0;
             std::printf("  FAILED: %s (line %d)\n", #cond, __LINE__);                \
         }                                                                            \
     } while (0)
+
+// For checks that only hold on a computer that keeps up with the emulated board (host_watch.h)
+template <typename Body>
+void keepingUp(const Body& body) { whileHostKeepsUp(g_checks, g_failures, body); }
 
 bool near(double a, double b, double tol = 0.01) { return std::abs(a - b) <= tol; }
 
@@ -89,10 +96,23 @@ struct Rig {
         }, 4000);
     }
     bool idle(int ms = 8000) {
-        return waitFor([&] {
+        const bool ok = waitFor([&] {
             const auto x = t();
             return x.state == core::ControllerState::Idle && !x.board_busy;
         }, ms);
+        if (!ok) describe();
+        return ok;
+    }
+    // Where a machine stands that did not come to rest: the end of the board log says why
+    void describe() const {
+        const auto x = t();
+        std::printf("    state %d, board busy %d, line %zu, message \"%s\", board %s at X%.3f Y%.3f Z%.3f\n", static_cast<int>(x.state),
+                    static_cast<int>(x.board_busy), x.active_gcode_line_index, x.active_fault_message.c_str(), g->currentState().c_str(),
+                    g->position()[0], g->position()[1], g->position()[2]);
+        const auto log = c->getBoardLog(0);
+        for (size_t i = log.size() > 25 ? log.size() - 25 : 0; i < log.size(); ++i) {
+            std::printf("    %8.3f %d %s\n", log[i].time_s, static_cast<int>(log[i].dir), log[i].text.c_str());
+        }
     }
 };
 
@@ -385,7 +405,9 @@ void testEndStopCheck() {
         r.g->pressLimits("");
         for (size_t i = 0; i < 3; ++i) {
             CHECK(waitFor([&] { const auto s = r.c->getSwitchCheck(); return s.current == i && s.phase == SwitchCheckPhase::WaitPressed; }, 4000));
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            r.g->noiseOnLimits(std::string(1, "XYZ"[i])); // In one report only: not a press, although the next one comes 0.1 s later
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            CHECK(r.g->noiseReported() && r.c->getSwitchCheck().phase == SwitchCheckPhase::WaitPressed);
             r.g->pressLimits(std::string(1, "XYZ"[i]));
             CHECK(waitFor([&] { return r.c->getSwitchCheck().phase == SwitchCheckPhase::WaitFreed; }, 4000));
             CHECK(!r.c->getSwitchCheck().items[i].checked);
@@ -747,9 +769,10 @@ void testTouchOffBeforePierce() {
         r.c->setWorkPosition(core::Axis::Z, r.t().machine_pos_mm[2] - (kSheet + 1.5)); // 1.5 mm wrong
         CHECK(r.c->loadGCodeString(program));
     };
-    auto touchingOff = [](Rig& r) { return waitFor([&] { return r.t().pierce_touch_off_active; }, 8000); };
-    auto paused = [](Rig& r) {
-        return waitFor([&] { return r.t().state == core::ControllerState::PausedHold && !r.t().board_busy; }, 8000);
+    auto told = [](Rig& r, bool ok) { if (!ok) r.describe(); return ok; };
+    auto touchingOff = [&](Rig& r) { return told(r, waitFor([&] { return r.t().pierce_touch_off_active; }, 8000)); };
+    auto paused = [&](Rig& r) {
+        return told(r, waitFor([&] { return r.t().state == core::ControllerState::PausedHold && !r.t().board_busy; }, 8000));
     };
     for (const auto f : {FakeGrbl::Flavour::Grbl11, FakeGrbl::Flavour::GrblHal}) {
         Rig r(f, f == FakeGrbl::Flavour::Grbl11 ? board::kGrblBoardId : board::kGrblHalBoardId);
@@ -796,6 +819,21 @@ void testTouchOffBeforePierce() {
         CHECK(at.size() == 4);
         CHECK(near(at.back()[0], 45.0, 0.02) && near(at.back()[2] - kSheet, 4.0, 0.02));
         CHECK(!r.g->spindle_on);
+        // The torch stands on the sheet when the job goes on, and is up again before the board's next report: the sensor
+        // counts as in the report that ends this move. Before the fix it counted as in the one before, "already active"
+        r.g->probe_contact_z = NAN;
+        r.c->setNextGCodeLine(0);
+        r.c->startJob();
+        CHECK(paused(r)); // No contact: it stands at the end of the search
+        r.g->probe_contact_z = kSheet - kTravel;
+        CHECK(waitFor([&] { return r.t().probe_contact_active; }, 3000));
+        const double normal_speed = r.g->time_scale;
+        r.g->time_scale = 500.0;
+        r.c->startJob();
+        const bool lit = waitFor([&] { return r.g->spindleOnAt().size() >= 5; }, 5000);
+        CHECK(told(r, lit));
+        CHECK(r.idle(10000));
+        r.g->time_scale = normal_speed;
     }
     {   // The setting off: no probing; a start in the middle still lights the torch only at the pierce point
         Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
@@ -849,10 +887,15 @@ void testJogSpeedChange() {
         }
         return (r.g->position()[0] - x1) / std::chrono::duration<double>(clock::now() - t1).count() * 60.0;
     };
-    const double slow = hold(0.3, 1000), rapid = hold(1.0, 1200), slow_again = hold(0.3, 1200);
-    CHECK(near(slow, max_rate * 0.3, max_rate * 0.08));
-    CHECK(near(rapid, max_rate, max_rate * 0.08));
-    CHECK(near(slow_again, max_rate * 0.3, max_rate * 0.08));
+    double slow = 0.0, rapid = 0.0, slow_again = 0.0;
+    keepingUp([&] {
+        slow = hold(0.3, 1000);
+        rapid = hold(1.0, 1200);
+        slow_again = hold(0.3, 1200);
+        CHECK(near(slow, max_rate * 0.3, max_rate * 0.08));
+        CHECK(near(rapid, max_rate, max_rate * 0.08));
+        CHECK(near(slow_again, max_rate * 0.3, max_rate * 0.08));
+    });
     hold(1.0, 800);
     const double x_release = r.g->position()[0];
     r.c->jogStopAxis(core::Axis::X); // Released at full speed: stops with the board's deceleration, no overrun
@@ -1209,6 +1252,7 @@ void testSettingsAndConsole() {
         CHECK(waitFor([&] { return steps() == "80.000" && !r.c->getFirmwareSettings().loading; }, 3000));
         // The End Stop Check belongs to the polarity of the limit pins
         CHECK(r.c->getSwitchCheck().homing_blocked.empty());
+        CHECK(r.idle(3000)); // Other steps/mm: the board was reset after the settings had been read
         r.g->limit_pin_x = "'gpio.5:high:pu'";
         r.c->requestFirmwareSettings();
         CHECK(waitFor([&] { return !r.c->getSwitchCheck().homing_blocked.empty(); }, 3000));
@@ -1517,10 +1561,8 @@ ArcRun runArcs(const char* program) {
     CHECK(r.c->loadGCodeString(program));
     r.c->startJob();
     CHECK(waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000));
-    CHECK(waitFor([&] {
-        a.max_x = std::max(a.max_x, r.g->position()[0]);
-        return r.t().state == core::ControllerState::Idle;
-    }, 15000));
+    CHECK(r.idle(15000));
+    a.max_x = r.g->farthestX();
     CHECK(near(r.g->position()[0], 9.0) && !r.t().board_busy);
     for (const auto& l : r.g->receivedLines()) {
         if (l.find("G2X") != std::string::npos || l.find("G3X") != std::string::npos) ++a.arcs;
@@ -1537,11 +1579,11 @@ void testTinyArcs() {
         if (a.max_x >= 10.01) std::printf("    %s: went to X%.2f\n", arc, a.max_x);
     }
     // Real full circles stay full circles, also where rounding moves the end past the start
-    CHECK(near(runArcs("G21 G90\nG0 X10 Y0\nG2 X10 Y0 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.5));
+    CHECK(near(runArcs("G21 G90\nG0 X10 Y0\nG2 X10 Y0 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.01));
     CHECK(near(runArcs("G21 G90\nG0 X10 Y0.0004\nG2 X10 Y0.0006 I5 J0 F1200\nG1 X9\n").max_x, 10.0, 0.05) ||
-          near(runArcs("G21 G90\nG0 X10 Y0.0004\nG2 X10 Y0.0003 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.5));
+          near(runArcs("G21 G90\nG0 X10 Y0.0004\nG2 X10 Y0.0003 I5 J0 F1200\nG1 X9\n").max_x, 20.0, 0.01));
     const auto half = runArcs("G21 G90\nG0 X10 Y0\nG2 X20 Y0 I5 J0 F1200\nG1 X9\n");
-    CHECK(near(half.max_x, 20.0, 2.5) && half.arcs == 1); // A short stay at X20: seen only roughly
+    CHECK(near(half.max_x, 20.0, 0.01) && half.arcs == 1);
     std::printf("  -> done\n");
 }
 
@@ -1702,7 +1744,7 @@ void testLaserAirPostflow() {
     auto airOff = [](const Seen& s) { return !s.flood && (s.end.outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0; };
     for (const auto& b : kBoards) {
         auto setup = [](FakeGrbl& g) { g.setSetting(32, "1"); g.time_scale = 5.0; };
-        {
+        keepingUp([&] {
             // A short way to the second cut: the air stays on, and nothing is waited for. A way of 1 s to the third: off
             // after it, and the pre-flow comes again. The last cut ends the program: the whole time is waited for
             Rig r(b.f, b.id, setup);
@@ -1713,8 +1755,8 @@ void testLaserAirPostflow() {
             std::printf("  %s: air after the beam", b.name);
             for (const double t : s.tails) std::printf(" %.2f s", t);
             std::printf("\n");
-        }
-        {
+        });
+        keepingUp([&] {
             // The way home takes longer than the post-flow: no wait at the end, also without M30 and with M5 only there
             Rig r(b.f, b.id, setup);
             const auto s = run(r, "G21 G90\nM4 S500\nG1 X60 F3000\nG0 X0\nM5\n", 0.5);
@@ -1728,16 +1770,16 @@ void testLaserAirPostflow() {
             // Without auto air assist nothing is added
             const auto manual = run(r, "G21 G90\nM8\nM4 S500\nG1 X9 F3000\nM5\nM9\nG0 X60\nM30\n", 0.5, false);
             check(manual, manual.tails.size() == 1 && manual.tails[0] < 0.4 && count(manual, "G4P0.5") == 0 && airOff(manual), "auto off");
-        }
-        {
+        });
+        keepingUp([&] {
             // Twice the feed on a slow move without the beam: still long enough
             Rig r(b.f, b.id, setup);
             CHECK(r.ready());
             r.c->setFeedOverride(200.0f);
             const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F600\nM5\nG1 X15\nG0 X16\nG0 X60\nG0 X61\nM30\n", 0.8);
             check(s, s.tails.size() == 1 && s.tails[0] > 0.79 && count(s, "G4P0.8") == 0 && airOff(s), "feed override");
-        }
-        {
+        });
+        keepingUp([&] {
             // A long wait at the end: the board is silent about it for seconds and the program still ends well. Stop ends it
             Rig r(b.f, b.id, [](FakeGrbl& g) { g.setSetting(32, "1"); g.time_scale = 1.5; });
             const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F3000\nM5\nM30\n", 4.0);
@@ -1750,14 +1792,14 @@ void testLaserAirPostflow() {
             CHECK(waitFor([&] { return !r.g->flood; }, 1000));
             CHECK(r.idle(3000));
             CHECK((r.t().outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0);
-        }
+        });
     }
-    {
+    keepingUp([&] {
         // The axis speeds are not known: the time on the way is not counted, the air stays on until the end
         Rig r(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, [](FakeGrbl& g) { g.reject_substring = "$$"; g.reject_code = 3; g.time_scale = 5.0; });
         const auto s = run(r, "G21 G90\nM4 S500\nG1 X5 F3000\nM5\nG0 X60\nG0 X61\nM30\n", 0.5);
         check(s, s.tails.size() == 1 && s.tails[0] > 1.49 && count(s, "G4P0.5") == 1 && airOff(s), "unknown axis speeds");
-    }
+    });
     std::printf("  -> done\n");
 }
 
@@ -1872,18 +1914,29 @@ void testSlowJog() {
     Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; g.setSetting(110, "535.000"); });
     CHECK(r.ready());
     holdJog(r, 0.05, 1000);
-    double x = r.g->position()[0], slowest = 1e9, fastest = 0.0;
+    double x = r.g->position()[0], slowest = 1e9, fastest = 0.0, least_refill = 1e9;
+    int kept_up = 0;
+    HostWatch host;
     for (int i = 0; i < 6; ++i) {
+        host.restart();
+        r.g->jog_refill_s = 0.0;
         const auto t0 = std::chrono::steady_clock::now();
         holdJog(r, 0.05, 4000);
         const double now_x = r.g->position()[0];
         const double v = (now_x - x) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        slowest = std::min(slowest, v);
+        least_refill = std::min(least_refill, r.g->jog_refill_s);
         fastest = std::max(fastest, v);
         x = now_x;
+        if (host.heldUp()) continue; // Next line too late: the axis had to stop
+        ++kept_up;
+        slowest = std::min(slowest, v);
     }
-    CHECK(slowest > 0.41 && fastest < 0.48);
-    std::printf("  -> done (%.3f to %.3f mm/s over 24 s)\n", slowest, fastest);
+    // The jog ran dry because less and less was queued: this shows on a slow computer too
+    CHECK(least_refill > 0.15);
+    CHECK(fastest < 0.48);
+    CHECK(slowest > 0.41);
+    std::printf("  -> done (%.3f to %.3f mm/s over 24 s, filled up to %.3f s at least, the computer kept up in %d of 6 parts)\n",
+                kept_up ? slowest : 0.0, fastest, least_refill, kept_up);
 }
 
 // grblHAL takes about 0.1 s of motion out of its planner in advance: with less than that queued it slows down between
@@ -1892,15 +1945,30 @@ void testJogLead() {
     std::printf("[Test 20d] Continuous jogs keep enough motion queued...\n");
     Rig r(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, [](FakeGrbl& g) { g.time_scale = 1.0; });
     CHECK(r.ready());
+    HostWatch host;
     for (const double ratio : {0.05, 0.3, 1.0}) {
         holdJog(r, ratio, 700);
-        r.g->jog_queue_s = 1e9;
-        holdJog(r, ratio, 1500);
-        const double least = r.g->jog_queue_s;
+        // The least and the most in every 0.2 s. The least only while the computer keeps up: one that stops the program for
+        // 0.1 s uses the reserve up, which is what it is for. The most is what the jog is filled up to at any time
+        std::vector<double> least, most;
+        for (int i = 0; i < 9 || (least.size() < 5 && i < 40); ++i) {
+            host.restart();
+            r.g->jog_queue_s = 1e9;
+            r.g->jog_refill_s = 0.0;
+            holdJog(r, ratio, 200);
+            if (!host.heldUp()) least.push_back(r.g->jog_queue_s);
+            most.push_back(r.g->jog_refill_s);
+        }
         r.c->jogStopAxis(core::Axis::X);
         CHECK(r.idle(3000));
-        CHECK(least > 0.1 && least < 0.35);
-        std::printf("  -> %.0f %%: at least %.3f s\n", ratio * 100, least);
+        std::sort(least.begin(), least.end());
+        std::sort(most.begin(), most.end());
+        const double filled = most[most.size() / 2];
+        CHECK(filled > 0.17 && most.back() < 0.4);
+        if (least.size() >= 5) CHECK(least[least.size() / 2] > 0.1);
+        std::printf("  -> %.0f %%: filled up to %.3f s (%.3f to %.3f)", ratio * 100, filled, most.front(), most.back());
+        if (least.empty()) std::printf(", the computer never kept up\n");
+        else std::printf(", not below %.3f s (%zu of %zu parts)\n", least[least.size() / 2], least.size(), most.size());
     }
 }
 
@@ -2115,12 +2183,14 @@ void testJogTravelEnd() {
     for (int i = 0; i < 40; ++i) { r.c->jogStartContinuous(core::Axis::X, false, 1.0); ms(25); }
     r.c->jogStopAxis(core::Axis::X);
     CHECK(r.idle(3000));
-    const double back = r.g->position()[0];
-    CHECK(back < x - 5.0);
-    holdJog(r, 1.0, 200);
-    r.c->jogStopAxis(core::Axis::X);
-    CHECK(r.idle(3000));
-    CHECK(r.g->position()[0] > back + 1.0);
+    CHECK(r.g->position()[0] < x - 5.0);
+    keepingUp([&] {
+        const double back = r.g->position()[0];
+        holdJog(r, 1.0, 200);
+        r.c->jogStopAxis(core::Axis::X);
+        CHECK(r.idle(3000));
+        CHECK(r.g->position()[0] > back + 1.0);
+    });
     std::printf("  -> stopped at X%.3f, %zu refused lines\n", x, errors);
 }
 

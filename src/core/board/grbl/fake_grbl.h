@@ -78,6 +78,7 @@ public:
     int    jog_hangs = 0;              // The next N cancelled jogs end at rest but stay in state Jog until a reset
     int    hold_hangs = 0;             // The next N feed holds end at rest but stay in Hold:1 until a reset
     double jog_queue_s = 1e9;          // Smallest time of motion that was queued while jogging (settable)
+    double jog_refill_s = 0.0;         // Largest one: what the application fills it up to (settable)
     double homing_seconds = 1.0;       // Simulated duration of a homing cycle
     int    homing_fail_code = 0;       // Homing ends with this alarm (8: switch does not release, 9: not found)
     bool   legacy_rt = true;           // grblHAL "RT+". false ("RT-"): ? ! ~ after an unread $ line are plain text
@@ -93,6 +94,7 @@ public:
     std::string limit_pin_x = "'gpio.5:low:pu'"; // FluidNC: in its configuration ($CD)
     int    macros_run = 0;             // FluidNC: macros started with a real-time byte
     std::string limit_pins;            // Pressed limit switches (Pn: letters). Set it with pressLimits()
+    std::string limit_noise;           // Letters that only the next status report shows. Set it with noiseOnLimits()
     bool   hard_limits = false;        // A press outside an alarm and homing: ALARM:1 (also switched on by $21)
     int    axes = 3;                   // 4: an A axis (grblHAL and FluidNC; GRBL 1.1 stays at 3)
 
@@ -101,6 +103,7 @@ public:
     size_t max_rx_used = 0;
     std::vector<std::string> received; // Every complete line received
     std::array<double, 4> pos{0.0, 0.0, 0.0, 0.0};
+    double max_x = 0.0;                // Farthest X of all moves
     std::string state = "Idle";
     bool   spindle_on = false, spindle_ccw = false, flood = false, mist = false;
     bool   arc_ok = false;
@@ -114,8 +117,13 @@ public:
     std::vector<Cut> cuts;             // Finished feed moves (the first 10000) and the S they ran with
     std::vector<double> air_tails;     // Every M9 that ended the flood: simulated seconds since the last cutting move
 
+    double farthestX() {
+        std::lock_guard<std::mutex> l(m_);
+        return max_x;
+    }
     std::array<double, 4> position() {
         std::lock_guard<std::mutex> l(m_);
+        advance(); // Where it is now, not where it was when the application last read from it
         return pos;
     }
     std::string currentState() {
@@ -164,6 +172,15 @@ public:
         std::lock_guard<std::mutex> l(m_);
         limit_pins = letters;
         if ((hard_limits || number(21) != 0) && !letters.empty() && state != "Alarm" && state != "Home") alarm(1);
+    }
+    // A disturbance on the wires of these switches, over before the report after the next
+    void noiseOnLimits(const std::string& letters) {
+        std::lock_guard<std::mutex> l(m_);
+        limit_noise = letters;
+    }
+    bool noiseReported() {
+        std::lock_guard<std::mutex> l(m_);
+        return limit_noise.empty();
     }
     // grblHAL's E-stop and motor fault inputs: nothing works until they are released and the board was reset
     void pressEstop(bool on) {
@@ -599,7 +616,8 @@ private:
         r += buf;
         std::string pins;
         if (probeTouching()) pins += 'P';
-        pins += limit_pins;
+        pins += limit_pins + limit_noise;
+        limit_noise.clear();
         if (door_) pins += 'D';
         if (estop_ && flavour_ != Flavour::Grbl11) pins += 'E';
         if (motor_fault_ && flavour_ != Flavour::Grbl11) pins += 'F';
@@ -698,12 +716,16 @@ private:
             current_feed_ = 0.0;
             return;
         }
+        jog_refill_s = std::max(jog_refill_s, jogQueued());
         travel(dt);
-        if (state == "Jog" && !planner_.empty() && planner_.back().jog && planner_.back().feed > 0.0) {
-            double d = 0.0;
-            for (size_t a = 0; a < 4; ++a) d += std::pow(planner_.back().target[a] - pos[a], 2);
-            jog_queue_s = std::min(jog_queue_s, std::sqrt(d) * 60.0 / planner_.back().feed);
-        }
+        if (state == "Jog" && !planner_.empty()) jog_queue_s = std::min(jog_queue_s, jogQueued());
+    }
+    // Time of jog motion in the planner
+    double jogQueued() const {
+        if (planner_.empty() || !planner_.back().jog || planner_.back().feed <= 0.0) return 0.0;
+        double d = 0.0;
+        for (size_t a = 0; a < 4; ++a) d += std::pow(planner_.back().target[a] - pos[a], 2);
+        return std::sqrt(d) * 60.0 / planner_.back().feed;
     }
     bool suspended() const { return jog_cancel_ || state.rfind("Hold", 0) == 0 || state.rfind("Door", 0) == 0; }
 
@@ -757,11 +779,14 @@ private:
                                          std::abs(thc_z_drift_mm));
             }
             const double speed = std::max(1.0, feed) / 60.0;
+            // However late this is called: arcs and probe moves go on in small steps, or it would jump over the farthest
+            // point of an arc (max_x) or the probe contact
             if (b.arc) {
-                const double step = speed * dt;
+                const double step = std::min(speed * dt, 0.1);
                 if (b.done + step >= b.length) {
                     dt -= (b.length - b.done) / speed;
                     pos = b.target;
+                    max_x = std::max(max_x, pos[0]);
                     finishBlock();
                     continue;
                 }
@@ -772,8 +797,9 @@ private:
                 pos[b.w] = b.cv + b.radius * std::sin(ang);
                 pos[b.n] = b.from[b.n] + (b.target[b.n] - b.from[b.n]) * f;
                 pos[3] = b.from[3] + (b.target[3] - b.from[3]) * f;
-                dt = 0.0;
-                break;
+                max_x = std::max(max_x, pos[0]);
+                dt -= step / speed;
+                continue;
             }
             std::array<double, 4> d{};
             double len = 0.0;
@@ -782,24 +808,15 @@ private:
                 len += d[a] * d[a];
             }
             len = std::sqrt(len);
-            const double step = speed * dt;
-            if (len <= step) {
-                dt -= len / speed;
-                pos = b.target;
-                const bool was_probe = b.probe;
-                finishBlock();
-                if (was_probe) {
-                    out("[PRB:" + values(pos) + ":0]");
-                    finishCompletion();
-                }
-                continue;
-            }
-            for (size_t a = 0; a < 4; ++a) pos[a] += d[a] / len * step;
-            dt = 0.0;
+            const double step = b.probe ? std::min(speed * dt, 0.01) : speed * dt;
+            const bool ends = len <= step;
+            for (size_t a = 0; a < 4; ++a) pos[a] = ends ? b.target[a] : pos[a] + d[a] / len * step;
+            max_x = std::max(max_x, pos[0]);
+            dt -= (ends ? len : step) / speed;
             if (b.probe && probeTouching()) {
                 if (probeTouchingZ()) pos[2] = probe_contact_z;
                 if (probeTouchingWall()) {
-                    // Back onto the wall along the radius (the last step may have gone a little past it)
+                    // Back onto the wall along the radius (the last step went a little past it)
                     const double r = std::hypot(pos[0] - probe_hole_x, pos[1] - probe_hole_y);
                     pos[0] = probe_hole_x + (pos[0] - probe_hole_x) / r * probe_hole_radius;
                     pos[1] = probe_hole_y + (pos[1] - probe_hole_y) / r * probe_hole_radius;
@@ -808,6 +825,13 @@ private:
                 out("[PRB:" + values(pos) + ":1]");
                 state = "Idle";
                 finishCompletion();
+            } else if (ends) {
+                const bool was_probe = b.probe;
+                finishBlock();
+                if (was_probe) {
+                    out("[PRB:" + values(pos) + ":0]");
+                    finishCompletion();
+                }
             }
         }
         countTail();

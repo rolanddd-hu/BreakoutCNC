@@ -287,7 +287,8 @@ private:
         bool             active = false;
         SwitchDef        current;
         SwitchCheckPhase phase = SwitchCheckPhase::None;
-        std::chrono::steady_clock::time_point since{};
+        std::chrono::steady_clock::time_point since{}; // First reading of the state waited for (0 = the last one was another)
+        uint64_t         report = 0;   // GRBL-family: the status report read last
         // Hard limits on: GRBL stops answering at the alarm until it is reset (0 = no reset due)
         std::chrono::steady_clock::time_point reset_board_at{};
         uint32_t         baseline = 0; // The other inputs when the switch was asked for
