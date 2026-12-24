@@ -3,7 +3,17 @@
 All notable changes to BreakoutCNC are listed here. The version number is set once, in `project(VERSION ...)` in
 [CMakeLists.txt](CMakeLists.txt); the window titles and the `.exe` file properties pick it up from there.
 
-## Unreleased
+## 0.5.1
+
+### After updating
+- **Make the first run without a workpiece.** Tool changes, Stop, Feed Hold and probing work differently now. All of it was
+  tested with the simulator and emulated boards, not yet on a real machine.
+- **A program without `G54` ... `G59` now runs in the active work offset**, no longer always in G54. Check which one is active before
+  **CYCLE START**.
+- **With *Auto Toolchanger* on the RNR board**, the M6 script now runs at a tool change. If your changer needs only the **ATC Change
+  Time**, switch **M6 script** off (*Scripts & Macros*).
+- Your own scripts can now stop with an error where a refused command or an impossible value was ignored before (details under
+  *Scripts*).
 
 ### Fixed
 - **A tool change typed in the MDI field started the loaded program** (RNR board and simulator). After `T2 M6` in the MDI
