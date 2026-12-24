@@ -285,7 +285,9 @@ void IoStatusBar::renderStatusAndEStopCard(
     }
 
     // Cycle Start & Emergency Stop Buttons: [ CYCLE START ] [ EMERGENCY STOP ]
-    ImGui::BeginDisabled(is_estop);
+    // A typed tool change is confirmed in the bar above the program. Here a second click would start the program.
+    const bool typed_tool_change = is_tool_change && telemetry.pending_tool_typed;
+    ImGui::BeginDisabled(is_estop || typed_tool_change);
     ImGui::PushStyleColor(ImGuiCol_Button,        theme::pal().btn_ok);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::pal().btn_ok_hov);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::pal().btn_ok_act);
@@ -299,7 +301,7 @@ void IoStatusBar::renderStatusAndEStopCard(
 
     const bool compact = (avail_w < 340.0f);
     std::string start_label_str;
-    if (is_tool_change) {
+    if (is_tool_change && !typed_tool_change) {
         start_label_str = compact ? "RESUME (M6)" : "RESUME CYCLE (M6)";
     } else if (is_surf_comp) {
         start_label_str = compact ? "CYCLE START\nsurface comp." : "CYCLE START\nsurface compensated";
@@ -323,6 +325,8 @@ void IoStatusBar::renderStatusAndEStopCard(
     ImGui::EndDisabled();
     if (is_estop && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Safety Lock: Cannot start cycle while E-Stop is active. Reset E-Stop first.");
+    } else if (typed_tool_change && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("A typed tool change is waiting. Finish it with the button above the program first.");
     } else if (is_surf_comp && ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Start G-Code execution with SURFACE COMPENSATION ACTIVE.\nAll Z movements contour to the probed height map.");
     } else if (ImGui::IsItemHovered()) {
@@ -612,8 +616,9 @@ void IoStatusBar::renderBottomIoStrip(
     if (telemetry.board_firmware_planned && !telemetry.simulator_mode) {
         // GRBL-family board: its own fixed terminals, as it reports them (A: and Pn:)
         const auto& caps = boardCaps(controller, telemetry);
+        const bool narrow = ImGui::GetContentRegionAvail().x < 1050.0f; // The titles go first, so all terminals stay in view
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("OUTPUTS:");
+        ImGui::TextDisabled(narrow ? "OUT:" : "OUTPUTS:");
         struct OutPill { const char* label; uint8_t bit; int channel; const char* tip; };
         const bool mill = controller.getConfigShared()->is_mill;
         const OutPill outs[] = {
@@ -634,12 +639,30 @@ void IoStatusBar::renderBottomIoStrip(
                                                           on ? "on" : "off", on ? "off" : "on");
         }
         ImGui::SameLine(0.0f, 18.0f);
-        ImGui::TextDisabled("BOARD INPUTS:");
+        ImGui::TextDisabled(narrow ? "IN:" : "BOARD INPUTS:");
+        // Inputs that do not fit next to the Diagnostics box are listed in the tooltip of "+N"
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float limit_x = ImGui::GetWindowWidth() - 135.0f;
+        size_t left = 0;
+        for (size_t i = 0; i < caps.io.size() && i < 64; ++i) left += board::isInput(caps.io[i]) ? 1 : 0;
+        std::string hidden_list;
+        size_t hidden = 0;
+        bool hidden_on = false;
         for (size_t i = 0; i < caps.io.size() && i < 64; ++i) {
             const auto& pt = caps.io[i];
             if (!board::isInput(pt)) continue;
-            ImGui::SameLine();
             const bool in_on = ((telemetry.board_inputs_mask >> i) & 1ULL) != 0;
+            const float end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x +
+                                ImGui::CalcTextSize(pt.label.c_str()).x + st.FramePadding.x * 2.0f;
+            --left;
+            const float more_w = left > 0 ? st.ItemSpacing.x + ImGui::CalcTextSize("+99").x + st.FramePadding.x * 2.0f : 0.0f;
+            if (hidden > 0 || end_x + more_w > limit_x) {
+                ++hidden;
+                hidden_on |= in_on;
+                hidden_list += "\n" + pt.label + (in_on ? ": active" : ": not active");
+                continue;
+            }
+            ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Button, in_on ? theme::pal().btn_ok : theme::pal().btn_neutral);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, in_on ? theme::pal().btn_ok_hov : theme::pal().btn_neutral_hov);
             char lbl[64];
@@ -650,6 +673,15 @@ void IoStatusBar::renderBottomIoStrip(
                 ImGui::SetTooltip("%s: %s\nReported by the board (Pn:%c). Its polarity is set in the board's settings.",
                                   pt.label.c_str(), in_on ? "active" : "not active", pt.status_letter ? pt.status_letter : '?');
             }
+        }
+        if (hidden > 0) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, hidden_on ? theme::pal().btn_ok : theme::pal().btn_neutral);
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "+%zu##FwInMore", hidden);
+            ImGui::SmallButton(lbl);
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("More inputs (the window is too narrow for them):%s", hidden_list.c_str());
         }
     } else {
         // Labels from the pin assignment: function or custom name per output / input (full text in the tooltips)
@@ -678,9 +710,11 @@ void IoStatusBar::renderBottomIoStrip(
             full_w += pillW("IN" + std::to_string(i + 1) + (in_names[i].empty() ? "" : " " + in_names[i]));
         }
         const bool compact = full_w > ImGui::GetContentRegionAvail().x - 135.0f;
+        const bool narrow  = ImGui::GetContentRegionAvail().x < 1050.0f; // Titles shorter as well
+        if (narrow) in_title = "IN:";
 
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("OUTPUTS:");
+        ImGui::TextDisabled(narrow ? "OUT:" : "OUTPUTS:");
         for (int pin = 1; pin <= core::kPhysicalOutputCount; ++pin) {
             ImGui::SameLine();
             const bool on = ((telemetry.physical_outputs_bitmask >> (pin - 1)) & 1U) != 0;
@@ -748,7 +782,8 @@ void IoStatusBar::renderBottomIoStrip(
     }
 
     static bool show_diagnostics = false;
-    if (show_diagnostics) {
+    const float pills_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+    if (show_diagnostics && pills_end_x + 12.0f < ImGui::GetWindowWidth() - 365.0f) { // Only where the inputs leave room
         ImGui::SameLine(ImGui::GetWindowWidth() - 365.0f);
         ImGui::TextDisabled("AckSeq:%u | Tick:%u | %.0f FPS",
                             telemetry.last_ack_seq,

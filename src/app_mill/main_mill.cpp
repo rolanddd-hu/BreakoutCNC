@@ -356,14 +356,25 @@ int main(int argc, char** argv) {
 
         ImGui::SameLine();
 
+        // In a window too narrow for all three columns the center and right columns scroll sideways. The left column with
+        // the E-stop always stays in view.
+        constexpr float kMinCenterColW = 340.0f;
+        const float columns_w   = kMinCenterColW + spacing_x + right_col_w;
+        const bool  scroll_cols = !minimal_layout && ImGui::GetContentRegionAvail().x < columns_w;
+        if (scroll_cols) {
+            ImGui::SetNextWindowContentSize(ImVec2(columns_w, 0.0f));
+            ImGui::BeginChild("##MillColumnsScroll", ImVec2(0.0f, workspace_h), false,
+                              ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        }
+        const float columns_h = scroll_cols ? ImGui::GetContentRegionAvail().y : workspace_h;
         const float center_col_w = minimal_layout
                                        ? ImGui::GetContentRegionAvail().x
-                                       : std::max(200.0f, ImGui::GetContentRegionAvail().x - right_col_w - spacing_x);
+                                       : std::max(kMinCenterColW, ImGui::GetContentRegionAvail().x - right_col_w - spacing_x);
 
         static bool s_mill_lua_open = saved_settings.ui.header_lua_open;
 
         // Center Column: Toolpath Viewport + G-Code Panel + Lua Scripting Deck (Full View Only)
-        ImGui::BeginChild("##MillCenterCol", ImVec2(center_col_w, workspace_h), false);
+        ImGui::BeginChild("##MillCenterCol", ImVec2(center_col_w, columns_h), false);
         {
             const bool is_tool_change = (telemetry.state == core::ControllerState::ToolChangeHold ||
                                          telemetry.pending_tool_number > 0);
@@ -378,14 +389,14 @@ int main(int argc, char** argv) {
                 gcode_h = gcode_panel.calculateDesiredHeight(0.0f, is_tool_change, 8);
             } else {
                 const float target_gcode_ratio = s_mill_lua_open ? 0.28f : 0.38f;
-                const float max_gcode_h = std::clamp(workspace_h * target_gcode_ratio, 160.0f, workspace_h - 220.0f);
+                const float max_gcode_h = std::clamp(columns_h * target_gcode_ratio, 160.0f, std::max(160.0f, columns_h - 220.0f));
                 gcode_h = gcode_panel.calculateDesiredHeight(max_gcode_h, is_tool_change);
             }
 
             // Viewport takes all remaining vertical space up to the top title bar
             const float viewport_h = minimal_layout
-                                         ? std::max(120.0f, workspace_h - gcode_h - spacing_y)
-                                         : std::max(120.0f, workspace_h - gcode_h - lua_reserved_h - spacing_y * 2.0f);
+                                         ? std::max(120.0f, columns_h - gcode_h - spacing_y)
+                                         : std::max(120.0f, columns_h - gcode_h - lua_reserved_h - spacing_y * 2.0f);
 
             ImGui::BeginChild("##MillViewport", ImVec2(0.0f, viewport_h), true);
             viewport.render(segments, telemetry, parse_res.bbox_min_mm, parse_res.bbox_max_mm, &controller);
@@ -451,7 +462,7 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
 
             const auto perf_right_col = std::chrono::steady_clock::now();
-            ImGui::BeginChild("##MillRightCol", ImVec2(right_col_w, workspace_h), false, ImGuiWindowFlags_NoScrollbar);
+            ImGui::BeginChild("##MillRightCol", ImVec2(right_col_w, columns_h), false, ImGuiWindowFlags_NoScrollbar);
             {
                 settings_search.renderField(); // Above the scrolling part, so it stays in view
                 ImGui::BeginChild("##MillSettingsScroll", ImVec2(0.0f, 0.0f), true);
@@ -1285,12 +1296,12 @@ int main(int argc, char** argv) {
                 if (telemetry.pending_tool_number > 0) {
                     ImGui::SameLine();
                     ImGui::TextColored(ui::theme::pal().text_warn,
-                                       "  |  WAITING FOR M6 -> INSERT T%d",
+                                       "  |  INSERT T%d",
                                        telemetry.pending_tool_number);
                     ImGui::SameLine(ImGui::GetWindowWidth() - 125.0f);
                     ImGui::PushStyleColor(ImGuiCol_Button, ui::theme::pal().btn_ok);
                     ImGui::PushStyleColor(ImGuiCol_Text, ui::theme::contrastText(ui::theme::pal().btn_ok));
-                    if (ImGui::SmallButton("Resume M6")) {
+                    if (ImGui::SmallButton(telemetry.pending_tool_typed ? "Tool ready" : "Resume M6")) {
                         controller.startJob();
                     }
                     ImGui::PopStyleColor(2);
@@ -1370,6 +1381,11 @@ int main(int argc, char** argv) {
                     if (ImGui::InputFloat("ATC Change Time (s)", &dwell, 0.5f, 2.0f, "%.1f")) {
                         cfg.tool_change.atc_dwell_seconds = std::clamp(dwell, 0.2f, 30.0f);
                         tc_changed = true;
+                    }
+                    if (!cfg.toolChangeIsDwell()) {
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextDisabled("Not used now: the M6 script changes the tool (Scripts & Macros, \"M6 script\").");
+                        ImGui::PopTextWrapPos();
                     }
                 }
 
@@ -1690,6 +1706,7 @@ int main(int argc, char** argv) {
             ImGui::EndChild(); // ##MillRightCol
             ui::perf::add("Settings column", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_right_col).count());
         } // if (!minimal_layout)
+        if (scroll_cols) ImGui::EndChild(); // ##MillColumnsScroll
 
         // Exit Confirmation Modal when cycle is active
         if (show_exit_confirm_modal) {

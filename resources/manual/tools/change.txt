@@ -14,7 +14,7 @@ image: tools_change.png
 ## The three modes
 
 = Manual Toolchange | The spindle stops, Z goes up, the program waits for you. The right choice for most machines.
-= Auto Toolchanger (ATC) | For a machine with a tool changer. **ATC Change Time** is the time one change takes. The script `scripts/mill/m6.lua` must be adapted to your changer.
+= Auto Toolchanger (ATC) | For a machine with a tool changer. The M6 script does the change: adapt `scripts/mill/m6.lua` to your changer. With **M6 script** unticked the program waits for the **ATC Change Time** with the spindle off and goes on.
 = Ignore M6 | The program goes on without stopping. Only for programs with one tool.
 
 ## Good to know

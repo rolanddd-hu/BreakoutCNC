@@ -267,6 +267,22 @@ bool FirmwarePlannedPath::produceJobLines() {
     const bool from_program = jobIsProgram(job_cursor_);
     const size_t seg_index = from_program ? jobProgramIndex(job_cursor_) : seg.segment_index;
 
+    if (seg.type == SegmentType::ToolChange && job_.tool_change != ToolChangeAction::Stop) {
+        if (job_.tool_change == ToolChangeAction::Dwell) {
+            std::vector<std::string> change;
+            bool vfd_off = false;
+            if (!emitOutputsFor(seg, change, &vfd_off) && vfd_off) { // The segment has the spindle off
+                job_produce_blocked_ = true;
+                job_sync_kind_ = SyncKind::SpindleChange;
+                job_sync_segment_ = seg_index;
+                return false; // Back here once the app's VFD has stopped it
+            }
+            emitter_.dwell(job_.tool_change_dwell_s, change);
+            for (auto& l : change) job_lines_.push_back({l, false, {}});
+        }
+        ++job_cursor_;
+        return true;
+    }
     if (seg.type == SegmentType::ToolChange || seg.type == SegmentType::ProgramStop) {
         job_produce_blocked_ = true;
         job_sync_kind_ = (seg.type == SegmentType::ToolChange) ? SyncKind::ToolChange : SyncKind::ProgramStop;
@@ -495,6 +511,9 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
         }
         case JobPhase::Draining:
         case JobPhase::SyncDrain: {
+            // Feed Hold just as the program ended or came to a tool change: the board is in Hold and takes no motion until
+            // Cycle Start. Going on here left it there: the retract waited for ever, and the next start was refused
+            if (job_held_) return;
             if (!job_drain_acked_ || !status_since_ack_ || fw_state_ != "Idle") return;
             if (!sent_moves_.empty()) {
                 tracker_index_ = sent_moves_.size() - 1;
@@ -513,7 +532,7 @@ void FirmwarePlannedPath::pumpJob(Clock::time_point now) {
             return;
         }
         case JobPhase::Finishing: {
-            if (protocol_.unacknowledged() != 0) return;
+            if (job_held_ || fw_state_ == "Hold" || protocol_.unacknowledged() != 0) return; // Also not by a report from before Cycle Start
             if (!job_finish_lines_.empty()) {
                 protocol_.sendLine(job_finish_lines_.front());
                 job_finish_lines_.pop_front();

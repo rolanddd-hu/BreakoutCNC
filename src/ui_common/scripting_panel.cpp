@@ -74,7 +74,12 @@ void ScriptingPanel::render(
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::pal().surface_warn);
         ImGui::BeginChild("##ScriptRunningBanner", ImVec2(0.0f, 46.0f), true, ImGuiWindowFlags_NoScrollbar);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(theme::pal().text_warn, "SCRIPT RUNNING: %s", telem.active_script_name.c_str());
+        // File name only: a whole path reached under the button. The path is in the tooltip.
+        const std::string file = util::pathToUtf8(util::pathFromUtf8(telem.active_script_name).filename());
+        const std::string& shown = file.empty() ? telem.active_script_name : file;
+        const bool fits = ImGui::CalcTextSize(("SCRIPT RUNNING: " + shown).c_str()).x < ImGui::GetContentRegionAvail().x - 118.0f;
+        ImGui::TextColored(theme::pal().text_warn, "%s%s", fits ? "SCRIPT RUNNING: " : "", shown.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", telem.active_script_name.c_str());
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 110.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, theme::pal().btn_danger);
         ImGui::PushStyleColor(ImGuiCol_Text, theme::contrastText(theme::pal().btn_danger));
@@ -114,6 +119,12 @@ void ScriptingPanel::render(
         if (fit_w >= 80.0f && fit_w <= 160.0f) {
             btn_w = fit_w;
         }
+    }
+
+    // Wide enough for the longest name; the buttons that do not fit in the row go to the next one
+    for (const size_t i : visible_indices) {
+        const float need_w = ImGui::CalcTextSize(sc.macro_buttons[i].label.c_str()).x + 24.0f;
+        btn_w = std::max(btn_w, std::min(need_w, avail_w));
     }
 
     int button_to_remove = -1;
@@ -449,18 +460,16 @@ void ScriptingPanel::render(
     // Scrollable Script Output Console
     const theme::Palette& pal = theme::pal();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.console_bg);
-    ImGui::BeginChild("##ScriptConsoleChild", ImVec2(0.0f, 130.0f), true, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::BeginChild("##ScriptConsoleChild", ImVec2(0.0f, 130.0f), true);
 
     {
         std::lock_guard<std::mutex> lock(log_mutex_);
         for (const auto& entry : logs_) {
             ImGui::TextColored(pal.console_time, "[%s]", entry.timestamp.c_str());
             ImGui::SameLine();
-            if (entry.is_error) {
-                ImGui::TextColored(pal.console_error, "%s", entry.text.c_str());
-            } else {
-                ImGui::TextColored(pal.console_ok, "%s", entry.text.c_str());
-            }
+            ImGui::PushTextWrapPos(0.0f); // The reason of an error is at its end
+            ImGui::TextColored(entry.is_error ? pal.console_error : pal.console_ok, "%s", entry.text.c_str());
+            ImGui::PopTextWrapPos();
         }
     }
 

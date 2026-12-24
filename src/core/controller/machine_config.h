@@ -160,7 +160,7 @@ struct ProbeConfig {
 // ============================================================================
 enum class ToolChangeMode : uint8_t {
     ManualPrompt = 0, // Stop spindle, retract Z, pause in ToolChangeHold for manual swap + Z touch-off, wait for Cycle Start
-    AutoAtc      = 1, // Automatic Tool Changer sequence (retract, actuate ATC dwell, apply offset, auto-continue)
+    AutoAtc      = 1, // Automatic tool changer: runs the M6 script and goes on by itself; script off: spindle off, dwell, go on
     IgnoreM6     = 2, // Ignore M6 commands (e.g. single-tool or Plasma profile)
 };
 
@@ -198,7 +198,7 @@ struct ToolChangeConfig {
     bool           move_to_park_xy   = false; // Move to fixed XY tool-change position on M6
     double         park_x_mm         = 0.0;
     double         park_y_mm         = 0.0;
-    double         atc_dwell_seconds = 2.5;   // Swap duration in AutoAtc mode
+    double         atc_dwell_seconds = 2.5;   // Swap duration in AutoAtc mode without the M6 script
 
     bool operator==(const ToolChangeConfig&) const = default;
 };
@@ -265,13 +265,19 @@ struct ScriptingConfig {
     bool        ihs_script_enabled  = false;
     std::string ihs_script_path     = "scripts/cut/m3_touch.lua";
 
-    // Dynamic Customizable UI Macro Buttons
-    std::vector<MacroButtonConfig> macro_buttons = {
-        {"Tool Touch",   "scripts/mill/probe_z.lua"},
-        {"Warmup",       "scripts/mill/spindle_warmup.lua"},
-        {"Park",         "scripts/mill/park.lua"},
-        {"Laser Offset", "scripts/cut/laser_offset.lua"}
-    };
+    // Dynamic Customizable UI Macro Buttons (a new installation starts with these)
+    std::vector<MacroButtonConfig> macro_buttons = millMacroButtons();
+
+    static std::vector<MacroButtonConfig> millMacroButtons() {
+        return {{"Tool Touch", "scripts/mill/probe_z.lua"},
+                {"Warmup",     "scripts/mill/spindle_warmup.lua"},
+                {"Park",       "scripts/mill/park.lua"}};
+    }
+    static std::vector<MacroButtonConfig> cutMacroButtons() {
+        return {{"Sheet Touch",  "scripts/cut/m3_touch.lua"},
+                {"Park",         "scripts/mill/park.lua"},
+                {"Laser Offset", "scripts/cut/laser_offset.lua"}};
+    }
 
     bool operator==(const ScriptingConfig&) const = default;
 };
@@ -433,6 +439,11 @@ struct MachineConfig {
             case GantrySlave::AFollowsZ: return 2;
             default:                     return -1;
         }
+    }
+
+    // Auto toolchanger with nothing to run: the change is only a wait. With the M6 script on, the script changes the tool.
+    bool toolChangeIsDwell() const noexcept {
+        return tool_change.mode == ToolChangeMode::AutoAtc && !(scripting.enabled && scripting.m6_script_enabled);
     }
 
     // Homing this axis squares the gantry

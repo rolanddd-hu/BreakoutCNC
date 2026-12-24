@@ -433,6 +433,7 @@ void test16() {
 
         auto cfg = controller.getConfig();
         cfg.tool_change.mode = rnr::core::ToolChangeMode::AutoAtc;
+        cfg.scripting.m6_script_enabled = false; // The change is a wait: the moves after it are planned at once
         cfg.tool_change.safe_z_mm = 25.0;
         controller.applyConfig(cfg);
 

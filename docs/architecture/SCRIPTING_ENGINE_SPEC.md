@@ -171,7 +171,6 @@ The scripting engine registers a clean, comprehensive `cnc` table in the Lua glo
 ### 4.6 Tooling & Machine Modals
 - `cnc.get_current_tool()`: Returns active tool number `T#`.
 - `cnc.get_pending_tool()`: Returns tool number requested by `M6 T#`.
-- `cnc.set_current_tool(num)`: Sets active tool number.
 - `cnc.get_feed_override()`: Returns active Feed% (e.g. `100.0`).
 - `cnc.set_feed_override(pct)`: Overrides feed rate percentage.
 
@@ -182,7 +181,6 @@ The scripting engine registers a clean, comprehensive `cnc` table in the Lua glo
 
 ### 4.8 Logging & User Interaction
 - `cnc.log(string)` / `print(string)`: Prints message to the application's Script Console log.
-- `cnc.message(string)`: Displays transient message on the status bar.
 - `cnc.prompt(title, message, {buttons})`: Opens a modal dialog in the UI and blocks script thread until operator clicks a button. Returns button string (e.g. `"OK"`, `"Cancel"`).
 
 ### 4.9 Mach3 Compatibility Shim
@@ -194,7 +192,7 @@ function Sleep(ms) cnc.sleep_ms(ms) end
 function GetDRO(id) ... end
 function SetDRO(id, val) ... end
 function DoOEMButton(id) ... end
-function Message(msg) cnc.message(msg) end
+function Message(msg) cnc.log(msg) end
 ```
 
 ---
@@ -257,9 +255,10 @@ function Message(msg) cnc.message(msg) end
 - **Execution:** Starts the file asynchronously (`runFileAsync`).
 - **Inside G-code programs:** Not executed. The parser shows a warning and ignores the M-code, so a running job can never start an unexpected script.
 
-### 5.4 Plasma Initial Height Sense Hook (`m3_touch.lua`)
-- **Trigger:** Prior to plasma arc ignition on `M3`.
-- **Sequence:** Probe downward until Ohmic sensor or Floating Head switch trips, back off by switch travel + pierce height, then ignite torch!
+### 5.4 Plasma Sheet Touch-Off (`m3_touch.lua`)
+- **Trigger:** A macro button. It is not run by `M3`; *Touch off before each pierce* in BreakoutCut does that for a program.
+- **Sequence:** Probe downward until the ohmic sensor or the floating head switch trips, set work Z 0 to the sheet surface, go
+  up to the pierce height. The torch stays off.
 
 ---
 

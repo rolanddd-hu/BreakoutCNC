@@ -1,4 +1,5 @@
 #include "core/board/grbl/grbl_messages.h"
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -25,7 +26,7 @@ int parseNumberList(const std::string& text, std::array<double, 4>& out) {
     while (*p && n < 4) {
         char* end = nullptr;
         const double v = std::strtod(p, &end);
-        if (end == p) break;
+        if (end == p || !(std::abs(v) < 1e9)) break; // Damaged line: no such position (nan and inf are read too)
         out[static_cast<size_t>(n++)] = v;
         p = end;
         if (*p != ',') break;
@@ -69,7 +70,7 @@ bool parseStatusReport(const std::string& line_in, StatusReport& out) {
             out.axes_reported = parseNumberList(val, out.wpos);
             out.has_wpos = out.axes_reported > 0;
         } else if (key == "WCO") {
-            out.has_wco = parseNumberList(val, out.wco) > 0;
+            out.has_wco = parseNumberList(val, out.wco) >= 3; // All of it: the position is counted from it
         } else if (key == "FS" || key == "F") {
             std::array<double, 4> v{};
             const int n = parseNumberList(val, v);
@@ -113,6 +114,7 @@ bool parseStatusReport(const std::string& line_in, StatusReport& out) {
         } else if (key == "THC") {
             out.has_thc = true;
             out.thc_voltage = std::atof(val.c_str());
+            if (!std::isfinite(out.thc_voltage)) out.thc_voltage = 0.0;
             const size_t comma = val.find(',');
             out.thc_flags = (comma == std::string::npos) ? std::string() : val.substr(comma + 1);
         }

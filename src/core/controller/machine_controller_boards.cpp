@@ -32,7 +32,9 @@ void MachineController::cancelScript() {
     // Also stop the motion the script started (MDI moves, probing, homing)
     std::lock_guard<std::mutex> lock(mutex_);
     const auto s = telemetry_.state;
-    if (!motionLocked().stopScriptMotion() && (s == ControllerState::Probing || s == ControllerState::Homing)) {
+    keep_tool_change_ = telemetry_.pending_tool_number > 0;
+    if (!motionLocked().stopScriptMotion() && (s == ControllerState::Probing || s == ControllerState::Homing) &&
+        !motionLocked().controlledStop()) {
         stopJobLocked(false);
     }
 }
@@ -221,11 +223,32 @@ bool MachineController::runM6ScriptLocked() {
     if (!config_.scripting.enabled || !config_.scripting.m6_script_enabled || !script_runner_) return false;
     const std::string resolved = scripting::resolveScriptPath(config_.scripting.m6_script_path);
     if (resolved.empty()) return false;
-    script_runner_->runFileAsync(resolved, [this](bool ok, const std::string&) {
-        // Operator confirmed "Tool Ready": continue the job
-        if (ok) this->startJob();
+    const bool typed = telemetry_.pending_tool_typed;
+    script_runner_->runFileAsync(resolved, [this, typed](bool ok, const std::string&) {
+        if (!ok) return;
+        // Operator confirmed "Tool Ready": continue the job. A typed tool change has no job to continue.
+        if (typed) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            finishTypedToolChangeLocked();
+        } else {
+            this->startJob();
+        }
     });
     return true;
+}
+
+void MachineController::takeProgramToolLocked(size_t segment) {
+    if (segment < program_->segments.size() && segment >= program_->first_tool_change) {
+        telemetry_.current_tool_number = program_->segments[segment].tool_number;
+    }
+}
+
+void MachineController::finishTypedToolChangeLocked() {
+    if (telemetry_.pending_tool_number == 0 || !telemetry_.pending_tool_typed) return; // Stopped or replaced meanwhile
+    telemetry_.current_tool_number = telemetry_.pending_tool_number;
+    telemetry_.pending_tool_number = 0;
+    telemetry_.pending_tool_description.clear();
+    if (telemetry_.state == ControllerState::ToolChangeHold) telemetry_.state = ControllerState::Idle;
 }
 
 std::vector<ToolpathSegment> MachineController::toolChangeMovesLocked() {

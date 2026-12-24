@@ -34,6 +34,8 @@ bool MachineController::loadGCodeString(const std::string& gcode_text) {
         }
         opts.dwell_p_milliseconds = config_.dwell_p_milliseconds;
         opts.tool_length_mode     = config_.tool_table.mode;
+        opts.initial_workspace    = kActiveWorkspace;
+        opts.start_unknown        = true;
         work_offset = telemetry_.work_offset_mm;
         warp = telemetry_.surface_compensation_active && surface_height_map_.is_valid;
         map = surface_height_map_;
@@ -58,6 +60,7 @@ bool MachineController::loadGCodeString(const std::string& gcode_text) {
     unwarped_program_ = parsed;
     program_text_ = std::make_shared<const std::string>(gcode_text);
     program_reparse_needed_ = false;
+    job_start_ = {};
     setProgramLocked(active);
     if (!warp) telemetry_.surface_compensation_active = false;
 
@@ -202,14 +205,17 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
         const bool l20 = (std::lround(l_val) == 20);
         const uint8_t target_wcs = static_cast<uint8_t>(std::lround(p_val) - 1);
         const char letters[4] = {'X', 'Y', 'Z', 'A'};
+        std::array<double, 4> offsets = telemetry_.workspace_offsets_mm[target_wcs];
         for (size_t a = 0; a < 4; ++a) {
             double v = 0.0;
             if (wordValue(letters[a], v)) {
-                v *= unit_scale;
+                if (a < 3) v *= unit_scale; // A is in degrees
                 // L2: offset value given directly. L20: offset such that the current tool tip reads `v`.
-                telemetry_.workspace_offsets_mm[target_wcs][a] = l20 ? wcsOffsetForLocked(a, v) : v;
+                offsets[a] = l20 ? wcsOffsetForLocked(a, v) : v;
+                if (!workOffsetAllowedLocked(offsets[a])) return false;
             }
         }
+        telemetry_.workspace_offsets_mm[target_wcs] = offsets;
         config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
         bumpWorkspaceRevisionLocked();
         refreshWorkFrameLocked();
@@ -220,20 +226,24 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
     // G92: make the current position read as the given work coordinates (adjusts the active WCS offset)
     if (hasG(92)) {
         const char letters[4] = {'X', 'Y', 'Z', 'A'};
-        bool any = false;
+        bool any = false, z_set = false;
+        std::array<double, 4> offsets = telemetry_.workspace_offsets_mm[telemetry_.active_workspace];
         for (size_t a = 0; a < 4; ++a) {
             double v = 0.0;
             if (wordValue(letters[a], v)) {
                 any = true;
-                v *= unit_scale;
-                telemetry_.workspace_offsets_mm[telemetry_.active_workspace][a] = wcsOffsetForLocked(a, v);
-                if (a == 2) telemetry_.thc_z_offset_mm = 0.0;
+                if (a < 3) v *= unit_scale;
+                offsets[a] = wcsOffsetForLocked(a, v);
+                if (!workOffsetAllowedLocked(offsets[a])) return false;
+                z_set |= a == 2;
             }
         }
         if (!any) {
             telemetry_.active_fault_message = "MDI rejected: G92 needs at least one axis word";
             return false;
         }
+        telemetry_.workspace_offsets_mm[telemetry_.active_workspace] = offsets;
+        if (z_set) telemetry_.thc_z_offset_mm = 0.0;
         config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
         bumpWorkspaceRevisionLocked();
         refreshWorkFrameLocked();
@@ -245,10 +255,20 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
     opts.dwell_p_milliseconds = config_.dwell_p_milliseconds;
     opts.initial_feed_mm_min  = mdi_feed_mm_min_;
     opts.tool_length_mode     = config_.tool_table.mode;
+    opts.initial_workspace    = telemetry_.active_workspace;
     auto mdi_res = gcode::GCodeParser::parse(gcode_line, telemetry_.work_pos_mm, 0.3, telemetry_.work_offset_mm, opts);
     if (mdi_res.hasErrors()) {
         telemetry_.active_fault_message = "MDI rejected: " + mdi_res.errors.front().text;
         return false;
+    }
+    if (telemetry_.pending_tool_number > 0) {
+        // It would take the place of the waiting one, and the program would go on with the wrong tool
+        for (const auto& seg : mdi_res.segments) {
+            if (seg.type != SegmentType::ToolChange) continue;
+            telemetry_.active_fault_message = "MDI rejected: a tool change is already waiting (T" +
+                                              std::to_string(telemetry_.pending_tool_number) + "). Finish or stop it first.";
+            return false;
+        }
     }
     double f_val = 0.0;
     if (wordValue('F', f_val) && f_val > 0.0) {
@@ -269,6 +289,24 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
             seg.type == SegmentType::CutArcCW || seg.type == SegmentType::CutArcCCW) {
             if (!checkLinearMoveLocked(seg.start_xyza_mm, seg.end_xyza_mm)) return false;
         }
+    }
+    // All of it is planned at once: with a decimal point forgotten (G1 X100000 F1) that took all memory, and the program
+    // stood still
+    double seconds = 0.0;
+    for (const auto& seg : mdi_res.segments) {
+        double move_s = 0.0;
+        for (size_t a = 0; a < 4; ++a) {
+            const double way = std::abs(seg.end_xyza_mm[a] - seg.start_xyza_mm[a]);
+            move_s = std::max(move_s, way / planner::TrajectoryPlanner::motionVelocityLimit(config_, a));
+        }
+        if (seg.type != SegmentType::RapidMove) move_s = std::max(move_s, seg.length_mm / std::max(0.05, seg.feed_mm_min / 60.0));
+        seconds += move_s + seg.dwell_seconds;
+    }
+    if (seconds > kMaxMdiSeconds) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "MDI rejected: this would take %.0f hours. Check the distance and the feed rate", seconds / 3600.0);
+        telemetry_.active_fault_message = buf;
+        return false;
     }
 
     // S word: update commanded spindle speed
@@ -325,6 +363,12 @@ bool MachineController::executeMdiCommand(const std::string& gcode_line) {
     }
     if (!moves.empty()) {
         mdi_accepted = motionLocked().startManualMoves(moves, ControllerState::Jogging, ManualMovePlan::Mdi);
+        if (mdi_accepted && config_.toolChangeIsDwell()) {
+            // T2 M6 with an auto toolchanger and no script: nobody confirms the tool, the change is this wait
+            for (const auto& seg : moves) {
+                if (seg.type == SegmentType::ToolChange) telemetry_.current_tool_number = seg.tool_number;
+            }
+        }
         return mdi_accepted;
     }
     mdi_accepted = true;
@@ -368,7 +412,89 @@ void MachineController::setNextGCodeLine(size_t line_index) {
 // ============================================================================
 // Job planning & execution
 // ============================================================================
-planner::FrameContext MachineController::jobFrameLocked() const {
+uint8_t MachineController::startWorkspaceLocked() const {
+    // A stopped program that had selected another one with G54 ... G59 left that active. Unless the operator has chosen
+    // one since, the program starts again in the one it was started in.
+    const uint8_t active = telemetry_.active_workspace;
+    return (job_start_.valid && active == job_left_workspace_) ? job_start_.workspace : active;
+}
+
+MachineController::JobStart MachineController::jobStartLocked(size_t start_seg) const {
+    const auto& segs = program_->segments;
+    bool moved_before = false; // Has the program moved anything up to here?
+    for (size_t i = 0; i < std::min(start_seg, segs.size()) && !moved_before; ++i) {
+        moved_before = segs[i].type == SegmentType::RapidMove || segs[i].type == SegmentType::CutLinear ||
+                       segs[i].type == SegmentType::CutArcCW || segs[i].type == SegmentType::CutArcCCW;
+    }
+    JobStart s;
+    s.valid      = true;
+    s.machine_mm = telemetry_.machine_pos_mm;
+    s.workspace  = startWorkspaceLocked();
+    s.homed      = telemetry_.axis_homed;
+    if (!moved_before || !job_start_.valid) return s; // It begins here
+
+    // It goes on after a stop. An axis it counts from its start goes on from there. One it has not named yet stays where
+    // the operator has moved it to meanwhile.
+    for (size_t a = 0; a < 4; ++a) {
+        const uint8_t bit = static_cast<uint8_t>(1U << a);
+        if (job_start_.lost_axes & bit) {
+            s.lost_axes |= bit;
+            continue;
+        }
+        const bool counts = (program_->start_relative_axes & bit) != 0;
+        const bool moved  = moved_since_job_ && std::abs(telemetry_.machine_pos_mm[a] - job_left_mm_[a]) > 0.01;
+        if (counts || !moved) {
+            s.machine_mm[a] = job_start_.machine_mm[a];
+            s.homed[a]      = job_start_.homed[a];
+        }
+    }
+    return s;
+}
+
+void MachineController::noteJobPlaceLocked() {
+    const auto st = telemetry_.state;
+    if (st == ControllerState::RunningGCode || st == ControllerState::DwellPierce) {
+        moved_since_job_ = false;
+    } else if (st == ControllerState::Jogging || st == ControllerState::Probing || st == ControllerState::Homing) {
+        // Not the moves the program itself asked for: its tool change and its touch-off
+        const bool tool_change = telemetry_.pending_tool_number > 0 && !telemetry_.pending_tool_typed;
+        if (!tool_change && !pierceTouchOffActiveLocked()) moved_since_job_ = true;
+    }
+    if (!moved_since_job_) job_left_mm_ = telemetry_.machine_pos_mm;
+}
+
+void MachineController::axisHomedLocked(size_t axis) {
+    // Homed before as well: the machine coordinates are the same again. Otherwise they are new from here on.
+    if (job_start_.valid && !job_start_.homed[axis]) job_start_.lost_axes |= static_cast<uint8_t>(1U << axis);
+}
+
+void MachineController::takeProgramFrameLocked(uint8_t workspace, uint16_t tlo_tool, double tlo_mm) {
+    bool changed = false;
+    if (workspace < 6) {
+        job_left_workspace_ = workspace;
+        if (workspace != telemetry_.active_workspace) {
+            telemetry_.active_workspace = workspace;
+            config_.active_workspace    = workspace;
+            bumpWorkspaceRevisionLocked();
+            changed = true;
+        }
+    }
+    if (config_.tool_table.mode == ToolLengthMode::ToolTable && tlo_tool != kTloInherit &&
+        (tlo_tool != telemetry_.active_tlo_tool || std::abs(tlo_mm - telemetry_.active_tlo_mm) > 1e-9)) {
+        telemetry_.active_tlo_tool = tlo_tool;
+        telemetry_.active_tlo_mm   = tlo_mm;
+        changed = true;
+    }
+    if (changed) refreshWorkFrameLocked();
+}
+
+void MachineController::programFinishedLocked() {
+    // The next start of a program that begins in the active work coordinate system is in the same one again
+    if (job_start_.valid && program_->uses_active_workspace) takeProgramFrameLocked(job_start_.workspace, kTloInherit, 0.0);
+    job_start_ = {};
+}
+
+planner::FrameContext MachineController::jobFrameLocked(const JobStart* start) const {
     planner::FrameContext f;
     f.enabled           = true;
     f.workspace_offsets = telemetry_.workspace_offsets_mm;
@@ -382,6 +508,12 @@ planner::FrameContext MachineController::jobFrameLocked() const {
     }
     // Shares the program's table: stays valid while a job holds the frame, even if a new program is loaded
     f.machine_targets = std::shared_ptr<const std::vector<MachineTarget>>(program_, &program_->machine_targets);
+    f.parse_offset_mm = program_->parse_offset_mm;
+    f.start_workspace = start ? start->workspace : startWorkspaceLocked();
+    if (start) {
+        f.start_known      = true;
+        f.start_machine_mm = start->machine_mm;
+    }
     return f;
 }
 
@@ -392,7 +524,7 @@ std::array<double, 4> MachineController::planFramePosLocked() const {
     return p;
 }
 
-bool MachineController::validateProgramForRunLocked(size_t start_seg) {
+bool MachineController::validateProgramForRunLocked(size_t start_seg, const JobStart& start) {
     const auto& prog = *program_;
     if (prog.hasErrors()) {
         telemetry_.active_fault_message = "Cannot start: program has errors. " + prog.firstErrorText();
@@ -400,13 +532,20 @@ bool MachineController::validateProgramForRunLocked(size_t start_seg) {
     }
     // Homing, tool table and soft limits: the same checks the program panel lists after loading
     MachineCheckInput in;
-    in.frame            = jobFrameLocked();
+    in.frame            = jobFrameLocked(&start);
     in.homed            = telemetry_.axis_homed;
     in.simulator        = telemetry_.simulator_mode;
     in.start_segment    = start_seg;
     in.include_warnings = false;
     in.board_thc        = motionLocked().boardRunsThc();
     fillBoardLimitsLocked(in.board);
+    for (size_t a = 0; a < 4; ++a) {
+        if (!((start.lost_axes & prog.start_relative_axes) >> a & 1U)) continue;
+        telemetry_.active_fault_message = std::string("Cannot start here: the program counts ") + kAxisNames[a] +
+                                          " from where it was started (G91 / G92), and homing has changed the machine "
+                                          "coordinates since. Start it from the first line.";
+        return false;
+    }
     const auto check = checkProgramAgainstMachine(prog, config_, in);
     if (!check.start_refusal.empty()) {
         telemetry_.active_fault_message = check.start_refusal;
@@ -459,7 +598,7 @@ bool MachineController::ProgramCheckKey::operator==(const ProgramCheckKey& o) co
            frame.enabled == o.frame.enabled && frame.workspace_offsets == o.frame.workspace_offsets &&
            frame.plan_workspace == o.frame.plan_workspace && frame.apply_tool_lengths == o.frame.apply_tool_lengths &&
            frame.tool_lengths == o.frame.tool_lengths && frame.inherit_tlo_mm == o.frame.inherit_tlo_mm &&
-           frame.machine_targets == o.frame.machine_targets;
+           frame.machine_targets == o.frame.machine_targets && frame.start_workspace == o.frame.start_workspace;
 }
 
 
@@ -471,11 +610,6 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
     const auto& segs = program_->segments;
     const uint8_t plan_ws = job_frame_.plan_workspace;
     const auto& offsets = job_frame_.workspace_offsets;
-    auto toPlan = [&](const std::array<double, 4>& p, uint8_t ws) {
-        std::array<double, 4> r{};
-        for (size_t a = 0; a < 4; ++a) r[a] = p[a] + offsets[std::min<uint8_t>(ws, 5)][a] - offsets[plan_ws][a];
-        return r;
-    };
     auto isMotion = [](const ToolpathSegment& s) {
         return s.type == SegmentType::RapidMove || s.type == SegmentType::CutLinear ||
                s.type == SegmentType::CutArcCW || s.type == SegmentType::CutArcCCW;
@@ -532,7 +666,7 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
         bool m3_active_before = false;
         for (size_t i = start_from_segment; i > 0; --i) {
             const auto& s = segs[i - 1];
-            if (s.type == SegmentType::ToolChange) {
+            if (s.type == SegmentType::ToolChange && config_.tool_change.mode != ToolChangeMode::IgnoreM6) {
                 break; // Tool change stops spindle
             }
             if ((s.outputs_mask & core::OutputBit::OUT1_TorchOrSpindle) != 0) {
@@ -543,7 +677,8 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
         if (m3_active_before || telemetry_.torch_or_spindle_on) {
             for (size_t i = start_from_segment; i < segs.size(); ++i) {
                 const auto& s = segs[i];
-                if (s.type == SegmentType::ToolChange && i > start_from_segment) {
+                if (s.type == SegmentType::ToolChange && i > start_from_segment &&
+                    config_.tool_change.mode != ToolChangeMode::IgnoreM6) {
                     break; // Do not scan beyond next tool change
                 }
                 if (s.spindle_rpm > 0) {
@@ -620,6 +755,7 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
             non_motion.end_xyza_mm   = cur;
             non_motion.workspace_index = plan_ws;
             non_motion.machine_target = kNoMachineTarget;
+            non_motion.axis_frames = 0;
             non_motion.tlo_tool = 0;
             prefix.push_back(non_motion);
         }
@@ -630,7 +766,7 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
             // Planning-frame start point of the first motion = end of the segment before it
             const std::array<double, 4> target_motion_start = (first_motion > 0)
                 ? planner::TrajectoryPlanner::transformTarget(segs[first_motion - 1], job_frame_)
-                : [&] { auto p = toPlan(fm.start_xyza_mm, fm.workspace_index); p[2] += planner::TrajectoryPlanner::toolLengthFor(fm, job_frame_); return p; }();
+                : cur;
             const std::array<double, 4> fm_end = planner::TrajectoryPlanner::transformTarget(fm, job_frame_);
 
             if (start_from_segment > 0) {
@@ -648,7 +784,8 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
                 const uint8_t travel_mask = (spindle_needed && !is_plasma) ? approach_mask : 0;
                 const bool is_cutting_motion = (fm.type == SegmentType::CutLinear ||
                                                 fm.type == SegmentType::CutArcCW || fm.type == SegmentType::CutArcCCW);
-                // A rapid goes to its own end from here. Torch and beam must be at the point where the program has them on
+                // A rapid goes to its own end from here: across at travel height, then down. Straight there it came down on
+                // the way, through whatever stands between. Torch and beam must be at the point where the program has them on
                 if (is_cutting_motion || (is_plasma && spindle_needed) || (is_beam && fm.type == SegmentType::Dwell)) {
                     if (std::hypot(target_motion_start[0] - cur[0], target_motion_start[1] - cur[1]) > 0.05) {
                         ToolpathSegment xy_move = makePrefix(SegmentType::RapidMove, fm);
@@ -664,6 +801,14 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
                         prefix.push_back(z_approach);
                         cur = target_motion_start;
                     }
+                }
+                else if (fm.type == SegmentType::RapidMove && cur[2] - fm_end[2] > 0.05 &&
+                         std::hypot(fm_end[0] - cur[0], fm_end[1] - cur[1]) > 0.05) {
+                    ToolpathSegment across = makePrefix(SegmentType::RapidMove, fm);
+                    across.end_xyza_mm  = {fm_end[0], fm_end[1], cur[2], fm_end[3]};
+                    across.outputs_mask = travel_mask;
+                    prefix.push_back(across);
+                    cur = across.end_xyza_mm;
                 }
                 if (is_plasma && spindle_needed && !telemetry_.dry_run_mode && fm.type != SegmentType::Dwell) {
                     prefix.push_back(spinUpDwell(fm)); // The cut is started in the middle: pierce again
@@ -706,6 +851,11 @@ std::vector<ToolpathSegment> MachineController::buildJobPrefixLocked(size_t star
 
 void MachineController::startJob() {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Cycle Start while a typed tool change waits confirms the tool and starts nothing. The next one starts the program.
+    if (telemetry_.state == ControllerState::ToolChangeHold && telemetry_.pending_tool_typed) {
+        finishTypedToolChangeLocked();
+        return;
+    }
     if (program_->segments.empty()) return;
 
     // SAFETY LOCK: Never allow Cycle Start while E-Stop is active or the board is disconnected
@@ -768,6 +918,16 @@ void MachineController::startJob() {
     const bool was_tool_hold = (telemetry_.state == ControllerState::ToolChangeHold || telemetry_.pending_tool_number > 0);
 
     size_t start_seg = resume.has_segment ? resume.segment : telemetry_.active_segment_index;
+    // The tool change was the last thing in the program (T1 M6, M30): confirming the tool ends it, it does not run it again
+    if (was_tool_hold && (start_seg >= program_->segments.size() ||
+                          (start_seg + 1 == program_->segments.size() && program_->segments[start_seg].type == SegmentType::ToolChange))) {
+        if (telemetry_.pending_tool_number > 0) telemetry_.current_tool_number = telemetry_.pending_tool_number;
+        telemetry_.pending_tool_number = 0;
+        telemetry_.pending_tool_description.clear();
+        telemetry_.active_fault_message.clear();
+        motion.finishJob();
+        return;
+    }
     if (start_seg >= program_->segments.size()) {
         start_seg = 0;
     }
@@ -778,9 +938,12 @@ void MachineController::startJob() {
         start_seg++;
     }
 
-    if (!validateProgramForRunLocked(start_seg)) {
+    const JobStart job_start = telemetry_.state == ControllerState::Idle || !job_start_.valid ? jobStartLocked(start_seg) : job_start_;
+    if (!validateProgramForRunLocked(start_seg, job_start)) {
         return;
     }
+    job_start_          = job_start;
+    job_left_workspace_ = telemetry_.active_workspace;
 
     if (was_tool_hold) {
         if (telemetry_.pending_tool_number > 0) {
@@ -846,8 +1009,11 @@ void MachineController::stopJobLocked(bool is_estop) {
     telemetry_.axis_vel_mm_min = {0.0, 0.0, 0.0, 0.0};
     telemetry_.current_feed_mm_min  = 0.0;
     telemetry_.segment_progress_0_to_1 = 0.0f;
-    telemetry_.pending_tool_number     = 0;
-    telemetry_.pending_tool_description.clear();
+    if (is_estop || !keep_tool_change_) {
+        telemetry_.pending_tool_number = 0;
+        telemetry_.pending_tool_description.clear();
+    }
+    keep_tool_change_ = false;
 
     if (is_estop) {
         // Immediate hard cut-off of every output on E-Stop
@@ -891,12 +1057,13 @@ void MachineController::stopJobLocked(bool is_estop) {
     }
 
     if (telemetry_.state != ControllerState::Disconnected && telemetry_.state != ControllerState::EStop) {
-        telemetry_.state = ControllerState::Idle;
+        telemetry_.state = restStateLocked();
     }
 }
 
 void MachineController::stopJob() {
     std::lock_guard<std::mutex> lock(mutex_);
+    keep_tool_change_ = false;
     if (pierceTouchOffActiveLocked()) {
         touch_off_.stop_requested = true;
         motionLocked().stopForEvent();
@@ -909,6 +1076,7 @@ void MachineController::stopJob() {
 
 void MachineController::setFeedOverride(float percent) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!std::isfinite(percent)) return;
     const float max_pct = firmwareBoardSelectedLocked() ? 200.0f : 250.0f;
     telemetry_.feed_override_pct = std::clamp(percent, 10.0f, max_pct);
     motionLocked().setFeedOverride(telemetry_.feed_override_pct);

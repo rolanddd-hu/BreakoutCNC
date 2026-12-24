@@ -3,6 +3,10 @@
 -- Gradually brings bearings up to operating temperature
 -- ============================================================================
 
+if cnc.machine_type() ~= "mill" then
+    error("Warmup is for a spindle. On this machine it would fire the torch or the laser")
+end
+
 local stages = {
     { rpm = 6000,  seconds = 60 },
     { rpm = 12000, seconds = 60 },
@@ -22,6 +26,7 @@ for i, stage in ipairs(stages) do
     local remaining = stage.seconds
     while remaining > 0 do
         cnc.sleep_ms(1000)
+        if not cnc.is_spindle_on() then error("The spindle is off: warmup ended") end
         remaining = remaining - 1
     end
 end

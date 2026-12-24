@@ -12,17 +12,23 @@
 #include "core/board/grbl/fake_grbl.h"
 #include "ui_common/steps_calibration.h"
 #include "host_watch.h"
+#include "virtual_workpiece.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <thread>
 
 using namespace rnr;
 using test::FakeGrbl;
+using test::ProbingCase;
+using test::kProbingRoutines;
+using test::makeProbingCase;
+using test::runProbingCase;
 
 namespace {
 
@@ -490,6 +496,55 @@ void testProbingSequences() {
     std::printf("  -> done\n");
 }
 
+// All probing scripts on a virtual workpiece, the same as on the RNR board (regression tests)
+void testProbingScripts(FakeGrbl::Flavour flavour, const char* board_id, const char* name) {
+    std::printf("[Test 5c] All probing scripts on %s...\n", name);
+    for (int i = 0; i < kProbingRoutines + 3; ++i) {
+        const bool narrow = i >= kProbingRoutines;
+        const int  routine = narrow ? std::array{16, 20, 21}[static_cast<size_t>(i - kProbingRoutines)] : i;
+        if (!narrow && i % 3 != static_cast<int>(flavour) % 3) continue; // Every routine on one of the boards
+        ProbingCase pc;
+        Rig r(flavour, board_id, [&pc, flavour](FakeGrbl& g) {
+            g.time_scale = 10.0;
+            if (flavour == FakeGrbl::Flavour::GrblHal) g.rx_size = 1024;
+            g.solid = [&pc](const std::array<double, 4>& p) { return pc.part.touches(p[0], p[1], p[2]); };
+        });
+        CHECK(r.ready());
+        auto cfg = r.c->getConfig();
+        makeProbingCase(pc, routine, narrow, 1 + static_cast<uint32_t>(flavour), cfg);
+        r.c->applyConfig(cfg);
+        const std::string why = runProbingCase(pc, {*r.c, [&](size_t a) { return r.g->position()[a]; }, [&] { return r.g->crashes.load(); },
+                                                    [&](int limit) {
+                                                        ms(40);
+                                                        return waitFor([&] { return r.t().state == core::ControllerState::Idle && !r.c->isScriptRunning() &&
+                                                                                    r.g->currentState() == "Idle"; }, limit);
+                                                    }});
+        CHECK(why.empty());
+        if (!why.empty()) std::printf("%s", why.c_str());
+    }
+    std::printf("  -> done\n");
+}
+
+void testHeightMap(FakeGrbl::Flavour flavour, const char* board_id) {
+    std::printf("[Test 5d] Height map of an uneven surface, then a program that follows it...\n");
+    test::UnevenSurface s;
+    Rig r(flavour, board_id, [&s](FakeGrbl& g) {
+        g.time_scale = 5.0;
+        g.solid = [&s](const std::array<double, 4>& p) { return s.touches(p[0], p[1], p[2]); };
+    });
+    CHECK(r.ready());
+    auto cfg = r.c->getConfig();
+    test::surfaceSettings(cfg);
+    r.c->applyConfig(cfg);
+    const std::string why = test::runHeightMapCase(s, {*r.c, [&](size_t a) { return r.g->position()[a]; }, [&] { return r.g->crashes.load(); },
+                                                       [&](int limit) {
+                                                           std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                                                           return waitFor([&] { return r.t().state == core::ControllerState::Idle && r.g->currentState() == "Idle"; }, limit);
+                                                       }});
+    CHECK(why.empty());
+    std::printf("%s  -> done\n", why.c_str());
+}
+
 const char* kJob =
     "G21 G90\n"
     "G0 X0 Y0 Z5\n"
@@ -531,6 +586,152 @@ void testJob() {
     std::printf("  -> done (max receive buffer use %zu bytes)\n", r.g->max_rx_used);
 }
 
+// T2 M6 typed in the MDI field: the same tool change as in a program (spindle off, retract, wait for the tool), but the
+// program neither starts nor moves from its line. Before, the board was sent nothing and nothing was said.
+void testTypedToolChange(FakeGrbl::Flavour flavour, const char* board_id, const char* name) {
+    std::printf("[Test 6c] Typed tool change on %s...\n", name);
+    for (const bool script : {false, true}) {
+        Rig r(flavour, board_id);
+        CHECK(r.ready());
+        auto cfg = r.c->getConfig();
+        cfg.scripting.m6_script_enabled = script;
+        r.c->applyConfig(cfg);
+        CHECK(r.idle());
+        CHECK(r.c->loadGCodeString(kJob));
+        r.c->setNextGCodeLine(5);
+        const auto before = r.t();
+        CHECK(before.active_gcode_line_index == 5);
+        CHECK(r.c->executeMdiCommand("M3 S1000"));
+        CHECK(waitFor([&] { return r.g->sawLineContaining("M3S1000") && !r.t().board_busy; }, 3000));
+
+        CHECK(r.c->executeMdiCommand("T2 M6"));
+        const bool waits = waitFor([&] {
+            const auto t = r.t();
+            return t.state == core::ControllerState::ToolChangeHold && !t.board_busy && near(r.g->position()[2], 25.0) &&
+                   (!script || t.has_script_prompt);
+        }, 8000);
+        CHECK(waits);
+        if (!waits) {
+            r.describe();
+            continue;
+        }
+        CHECK(r.t().pending_tool_number == 2 && r.t().pending_tool_typed);
+        CHECK(!r.t().torch_or_spindle_on);
+        CHECK(r.g->sawLineContaining("M5"));
+        CHECK(!r.g->sawLineContaining("M6"));
+        CHECK(!r.c->executeMdiCommand("T3 M6")); // One is waiting
+        CHECK(r.t().pending_tool_number == 2);
+
+        if (script) r.c->submitScriptPromptResponse("T2 already probed");
+        else r.c->startJob(); // The button in the bar: the tool is in
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && !r.c->isScriptRunning(); }, 5000));
+        CHECK(!waitFor([&] { return r.t().state != core::ControllerState::Idle || r.g->currentState() != "Idle"; }, 400)); // Nothing starts
+        const auto after = r.t();
+        CHECK(after.current_tool_number == 2 && after.pending_tool_number == 0);
+        CHECK(after.active_gcode_line_index == before.active_gcode_line_index);
+        CHECK(after.active_segment_index == before.active_segment_index);
+        CHECK(near(r.g->position()[0], 0) && near(r.g->position()[1], 0) && near(r.g->position()[2], 25.0));
+        if (flavour != FakeGrbl::Flavour::Grbl11) continue;
+
+        // The next Cycle Start is an ordinary one: the program runs from its line, up to its own tool change
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::ToolChangeHold && (!script || r.t().has_script_prompt); }, 15000));
+        CHECK(!r.t().pending_tool_typed);
+        CHECK(waitFor([&] { return !r.t().board_busy; }, 5000));
+        if (script) r.c->submitScriptPromptResponse("T2 already probed");
+        else r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && r.g->currentState() == "Idle"; }, 15000));
+        CHECK(near(r.g->position()[0], 0) && near(r.g->position()[1], 0) && near(r.g->position()[2], 5));
+        CHECK(r.t().active_segment_index == r.c->getProgram()->segments.size());
+    }
+    if (flavour == FakeGrbl::Flavour::Grbl11) {
+        // Stopped while it waits: the old tool stays, and nothing is left waiting
+        Rig r(flavour, board_id);
+        CHECK(r.ready());
+        CHECK(r.c->executeMdiCommand("T2 M6"));
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::ToolChangeHold && !r.t().board_busy; }, 8000));
+        r.c->stopJob();
+        CHECK(r.idle());
+        CHECK(r.t().current_tool_number != 2 && r.t().pending_tool_number == 0);
+        // Ignore M6: nothing happens, as on the RNR board
+        auto cfg = r.c->getConfig();
+        cfg.tool_change.mode = core::ToolChangeMode::IgnoreM6;
+        r.c->applyConfig(cfg);
+        CHECK(r.idle());
+        CHECK(r.c->executeMdiCommand("T2 M6"));
+        CHECK(!waitFor([&] { return r.t().state != core::ControllerState::Idle || r.t().pending_tool_number != 0; }, 300));
+    }
+    std::printf("  -> done\n");
+}
+
+// M6 Mode on a GRBL-family board: "Ignore M6" and "Auto Toolchanger" do not make the program wait for the operator
+void testToolChangeModes() {
+    std::printf("[Test 6d] Auto toolchanger and ignored M6 in a program...\n");
+    const std::string script = (std::filesystem::temp_directory_path() / "breakout_board_test_atc.lua").string();
+    { std::ofstream(script) << "cnc.gcode('G90 G1 Z12 F3000')\ncnc.wait_idle()\nreturn true\n"; }
+    struct Case { core::ToolChangeMode mode; bool script; };
+    for (const Case k : {Case{core::ToolChangeMode::IgnoreM6, true}, Case{core::ToolChangeMode::AutoAtc, false},
+                         Case{core::ToolChangeMode::AutoAtc, true}}) {
+        for (const bool typed : {false, true}) {
+            Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+            CHECK(r.ready());
+            auto cfg = r.c->getConfig();
+            cfg.tool_change.mode = k.mode;
+            cfg.tool_change.atc_dwell_seconds = 0.6;
+            cfg.scripting.m6_script_enabled = k.script;
+            cfg.scripting.m6_script_path = script;
+            r.c->applyConfig(cfg);
+            CHECK(r.idle());
+            r.c->selectToolInSpindle(7);
+            const bool atc = k.mode == core::ToolChangeMode::AutoAtc;
+            if (typed) {
+                CHECK(r.c->executeMdiCommand("M3 S1000"));
+                CHECK(r.idle());
+                CHECK(r.c->executeMdiCommand("T2 M6"));
+            } else {
+                CHECK(r.c->loadGCodeString("G21 G90\nM3 S1000\nG1 X5 F1500\nT2 M6\nM3\nG1 X10\n"));
+                r.c->startJob();
+            }
+            bool held = false;
+            const double end_x = typed ? 0.0 : 10.0;
+            const bool runs_script = atc && k.script;
+            const double end_z = runs_script && typed ? 12.0 : 0.0; // The program goes back to its own height
+            double top_z = 0.0;
+            const int tool = typed && !atc ? 7 : 2;
+            ms(60);
+            const bool done = waitFor([&] {
+                const auto t = r.t();
+                held = held || (t.state == core::ControllerState::ToolChangeHold && !runs_script);
+                top_z = std::max(top_z, t.work_pos_mm[2]);
+                return t.state == core::ControllerState::Idle && !r.c->isScriptRunning() && r.g->currentState() == "Idle" &&
+                       near(r.g->position()[0], end_x) && near(r.g->position()[2], end_z) && t.current_tool_number == tool;
+            }, 10000);
+            CHECK(done);
+            CHECK(!held);
+            CHECK((top_z > 11.9) == runs_script);
+            CHECK(!r.g->sawLineContaining("M6"));
+            if (atc && !k.script) CHECK(r.g->sawLineContaining("G4P0.6"));
+            if (!done || held) {
+                std::printf("  mode %d, script %d, typed %d, tool %d\n", static_cast<int>(k.mode), k.script, typed, r.t().current_tool_number);
+                r.describe();
+            }
+        }
+    }
+    {
+        // A program without a tool change does not say which tool is in the spindle
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        CHECK(r.ready());
+        r.c->selectToolInSpindle(3);
+        CHECK(r.c->loadGCodeString("G21 G90\nG1 X5 F1500\n"));
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && near(r.g->position()[0], 5.0); }, 8000));
+        CHECK(r.t().current_tool_number == 3);
+    }
+    std::error_code ec;
+    std::filesystem::remove(script, ec);
+    std::printf("  -> done\n");
+}
+
 // G53 in a program: the target comes from the program's machine target table when the job runs, so a work offset
 // changed after loading does not move it (firmware path)
 void testMachineCoordinateJob() {
@@ -548,6 +749,122 @@ void testMachineCoordinateJob() {
     CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && r.g->currentState() == "Idle"; }, 15000));
     const auto p = r.g->position();
     CHECK(near(p[2], -4.0) && near(p[0], 9.0) && near(p[1], 7.0));
+    std::printf("  -> done\n");
+}
+
+// The same rules as on the RNR board (testAxesNotNamed, testDrillReturnHeight, testProgramInTheActiveOffset in the
+// regression tests): a program does not move an axis it has not named, and the readout follows its work offset and tool
+void testProgramStart() {
+    std::printf("[Test 6e] Axes a program does not name, and the work offset it runs in...\n");
+    Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+    CHECK(r.ready());
+    double low = 0.0, travel_low = 0.0, travel_high = 0.0; // Z anywhere, and between the holes at X2 and X6
+    auto place = [&](double x, double y, double z) {
+        CHECK(r.c->executeMdiCommand("G0 X" + std::to_string(x) + " Y" + std::to_string(y) + " Z" + std::to_string(z)));
+        CHECK(r.idle());
+    };
+    auto start = [&] {
+        low = travel_low = 1e9;
+        travel_high = -1e9;
+        r.c->startJob();
+        const bool ran = waitFor([&] { return r.t().state == core::ControllerState::RunningGCode; }, 2000);
+        CHECK(ran);
+        if (!ran) std::printf("  %s\n", r.t().active_fault_message.c_str());
+        CHECK(waitFor([&] {
+            const auto p = r.g->position();
+            low = std::min(low, p[2]);
+            if (p[0] > 2.05 && p[0] < 5.95) { travel_low = std::min(travel_low, p[2]); travel_high = std::max(travel_high, p[2]); }
+            return r.t().state == core::ControllerState::Idle && r.g->currentState() == "Idle";
+        }, 15000));
+    };
+    auto run = [&](const std::string& program) { CHECK(r.c->loadGCodeString(program)); start(); };
+    auto at = [&](double x, double y, double z) {
+        const auto p = r.g->position();
+        const bool ok = near(p[0], x) && near(p[1], y) && near(p[2], z);
+        if (!ok) std::printf("  at X%.3f Y%.3f Z%.3f, not X%.3f Y%.3f Z%.3f\n", p[0], p[1], p[2], x, y, z);
+        return ok;
+    };
+    auto cfg = r.c->getConfig();
+    cfg.start_lift_to_safe_z = false;
+    cfg.tool_change.mode = core::ToolChangeMode::IgnoreM6;
+    r.c->applyConfig(cfg);
+    CHECK(r.idle());
+
+    place(4, 5, 10);
+    run("G21 G90\nG0 X8 Y9\nG1 X9 F1200\nG2 X13 I2\nM30\n");
+    CHECK(at(13, 9, 10) && low > 9.99);
+    CHECK(r.g->sawLineContaining("G2")); // Still one arc for the board
+    run("G21 G90\nG0 X0 Y0\nG1 Z-1 F1200\nM30\n");
+    CHECK(at(0, 0, -1));
+    place(4, 5, 10);
+    CHECK(r.c->loadGCodeString("G21 G91\nG0 X2\nG1 Z-1 F1200\nM30\n"));
+    start();
+    CHECK(at(6, 5, 9));
+    start();
+    CHECK(at(8, 5, 8));
+
+    r.c->setWorkspaceOffset(1, {1.0, 1.0, -6.0, 0.0});
+    run("G21 G90 G54\nG0 X4 Y6 Z10\nG55\nG0 X8 Y9\nM30\n");
+    CHECK(at(9, 10, 10));
+    CHECK(r.t().active_workspace == 1); // The readout shows what the program has left active, as with the RNR board
+    CHECK(near(r.t().work_pos_mm[0], 8.0) && near(r.t().work_pos_mm[2], 16.0));
+    run("G21 G90\nG0 X5 Y5 Z5\nG54 G0 X1\nM30\n"); // Begins in the active one, and so does the next run
+    CHECK(at(1, 6, -1));
+    CHECK(r.t().active_workspace == 1);
+    start();
+    CHECK(at(1, 6, -1));
+    r.c->selectWorkspace(0);
+
+    r.c->setWorkspaceOffset(0, {0.0, 0.0, 0.0, 0.0});
+    place(0, 0, 0);
+    CHECK(r.c->loadGCodeString("G21 G90\nG53 G0 Z8\nG0 X2 Y0\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nM30\n"));
+    r.c->setWorkspaceOffset(0, {0.0, 0.0, -12.0, 0.0}); // Touched off after loading
+    start();
+    CHECK(at(6, 0, 8));
+    CHECK(r.g->sawLineContaining("Z-13"));
+    CHECK(travel_low > 7.99 && travel_high < 8.01);
+    r.c->setWorkspaceOffset(0, {0.0, 0.0, 0.0, 0.0});
+    place(0, 0, -2);
+    run("G21 G90\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nM30\n"); // Below the R plane: not across at that height
+    CHECK(at(6, 0, 1));
+    CHECK(travel_low > 0.99);
+
+    // M0 as the last thing: Cycle Start ends the program, it does not run it again
+    place(0, 0, 0);
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nG1 X3 F1200\nM8\nM0\nM5\nM30\n"));
+    r.c->startJob();
+    CHECK(waitFor([&] { return r.t().state == core::ControllerState::PausedHold && r.g->currentState() == "Idle"; }, 8000));
+    r.c->startJob();
+    bool moved = false;
+    CHECK(!waitFor([&] { moved = moved || !near(r.g->position()[0], 3.0); return moved; }, 700));
+    CHECK(r.t().state == core::ControllerState::Idle && r.t().active_segment_index == r.t().total_segments);
+    CHECK(r.t().active_fault_message.empty() && (r.t().outputs_bitmask & core::OutputBit::OUT3_FloodCoolant) == 0);
+    CHECK(r.idle());
+    // The same with a tool change as the last thing
+    cfg = r.c->getConfig();
+    cfg.tool_change.mode = core::ToolChangeMode::ManualPrompt;
+    r.c->applyConfig(cfg);
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nG1 X4 F1200\nT5 M6\nM30\n"));
+    r.c->startJob();
+    CHECK(waitFor([&] { return r.t().state == core::ControllerState::ToolChangeHold && r.g->currentState() == "Idle"; }, 8000));
+    r.c->startJob();
+    moved = false;
+    CHECK(!waitFor([&] { moved = moved || !near(r.g->position()[0], 4.0); return moved; }, 700));
+    CHECK(r.t().state == core::ControllerState::Idle && r.t().current_tool_number == 5 && r.t().active_segment_index == r.t().total_segments);
+    cfg.tool_change.mode = core::ToolChangeMode::IgnoreM6;
+    r.c->applyConfig(cfg);
+    CHECK(r.idle());
+
+    // The tool length of the program's G43 is the active one afterwards: touching off with another length went wrong
+    cfg = r.c->getConfig();
+    cfg.tool_table.mode = core::ToolLengthMode::ToolTable;
+    cfg.tool_table.tools[1].length_mm = 5.0;
+    cfg.tool_table.tools[2].length_mm = 8.0;
+    r.c->applyConfig(cfg);
+    CHECK(r.idle());
+    run("G21 G90\nG43 H1\nG0 X1 Y1 Z20\nG43 H2\nG0 Z10\nM30\n");
+    CHECK(at(1, 1, 18));
+    CHECK(r.t().active_tlo_tool == 2 && near(r.t().active_tlo_mm, 8.0) && near(r.t().work_pos_mm[2], 10.0));
     std::printf("  -> done\n");
 }
 
@@ -2340,6 +2657,54 @@ void testBoardButtons() {
         CHECK(waitFor([&] { return std::abs(r.g->position()[0] - x) > 1.0; }, 3000));
         CHECK(r.idle(15000));
         CHECK(near(r.g->position()[0], 0.0));
+
+        // Feed Hold in the program, the button on the machine to go on: the rest of the program was never sent
+        std::string text;
+        for (int i = 1; i <= 80; ++i) text += "G1 X" + std::to_string(i % 2 ? 6 : 0) + " F3000\n";
+        CHECK(r.c->loadGCodeString(text));
+        r.g->time_scale = 20.0;
+        r.c->startJob();
+        CHECK(waitFor([&] { return r.g->position()[0] > 2.0; }, 4000));
+        r.c->pauseJob();
+        CHECK(waitFor([&] { return r.g->currentState() == "Hold:0"; }, 2000));
+        ms(250);
+        CHECK(r.t().state == core::ControllerState::PausedHold);
+        r.g->pressCycleStart();
+        CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && r.g->finishedCuts().size() >= 82; }, 15000));
+        CHECK(r.t().active_segment_index == r.t().total_segments);
+    }
+    {
+        // Feed Hold in the moment a program ends or comes to a tool change: the board was left in Hold, the retract waited for
+        // ever and the next Cycle Start was refused
+        Rig r(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        CHECK(r.ready());
+        auto cfg = r.c->getConfig();
+        cfg.tool_change.mode = core::ToolChangeMode::ManualPrompt;
+        r.c->applyConfig(cfg);
+        int held = 0;
+        for (int i = 0; i < 24; ++i) {
+            const bool change = i % 2 != 0;
+            CHECK(r.idle());
+            CHECK(r.c->loadGCodeString(std::string("G21 G90\nG0 X0\nG1 X4 F3000\n") + (change ? "T3 M6\nG1 X6\nM30\n" : "M30\n")));
+            r.c->startJob();
+            CHECK(waitFor([&] { return near(r.g->position()[0], 4.0); }, 4000));
+            ms(i * 5);
+            const auto before = r.t().state;
+            r.c->pauseJob();
+            if (before == core::ControllerState::RunningGCode && r.t().state == core::ControllerState::PausedHold) {
+                ++held;
+                ms(150);
+                CHECK(r.t().state == core::ControllerState::PausedHold && r.g->currentState() == "Hold:0");
+                r.c->startJob();
+            }
+            if (change) {
+                CHECK(waitFor([&] { return r.t().state == core::ControllerState::ToolChangeHold && r.g->currentState() == "Idle"; }, 5000));
+                r.c->startJob();
+            }
+            CHECK(waitFor([&] { return r.t().state == core::ControllerState::Idle && r.g->currentState() == "Idle"; }, 5000));
+            CHECK(near(r.g->position()[0], change ? 6.0 : 4.0));
+        }
+        CHECK(held > 3);
     }
     std::printf("  -> done\n");
 }
@@ -2362,6 +2727,37 @@ int main(int argc, char** argv) {
         std::printf("%d of %d program stop checks failed\n", g_failures, g_checks);
         return g_failures ? 1 : 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "tool") {
+        testTypedToolChange(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1");
+        testTypedToolChange(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL");
+        testTypedToolChange(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC");
+        testToolChangeModes();
+        std::printf("%d of %d tool change checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "surface") {
+        testHeightMap(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId);
+        testHeightMap(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId);
+        std::printf("%d of %d height map checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "probing") {
+        testProbingScripts(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1");
+        testProbingScripts(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL");
+        testProbingScripts(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC");
+        std::printf("%d of %d probing checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "buttons") {
+        testBoardButtons();
+        std::printf("%d of %d button checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "start") {
+        testProgramStart();
+        std::printf("%d of %d program start checks failed\n", g_failures, g_checks);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "laser") {
         testLaserPowerChanges();
         testLaserAirPreflow();
@@ -2372,7 +2768,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 2 && std::string(argv[1]) == "--part") {
         if (std::sscanf(argv[2], "%zu/%zu", &part, &parts) != 2 || part < 1 || part > parts) {
-            std::printf("Usage: board_tests [--part N/M | plasma | laser | stop]\n");
+            std::printf("Usage: board_tests [--part N/M | plasma | laser | stop | tool | start]\n");
             return 2;
         }
     }
@@ -2390,7 +2786,16 @@ int main(int argc, char** argv) {
         testHomingAndProbing,
         testEndStopCheck,
         testProbingSequences,
+        [] { testProbingScripts(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1"); },
+        [] { testProbingScripts(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL"); },
+        [] { testProbingScripts(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC"); },
+        [] { testHeightMap(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId); },
         testJob,
+        [] { testTypedToolChange(FakeGrbl::Flavour::Grbl11, board::kGrblBoardId, "GRBL 1.1"); },
+        [] { testTypedToolChange(FakeGrbl::Flavour::GrblHal, board::kGrblHalBoardId, "grblHAL"); },
+        [] { testTypedToolChange(FakeGrbl::Flavour::FluidNC, board::kFluidNcBoardId, "FluidNC"); },
+        testToolChangeModes,
+        testProgramStart,
         testMachineCoordinateJob,
         testLineTracking,
         testArcs,

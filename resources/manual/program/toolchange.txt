@@ -22,6 +22,12 @@ The lower picture. The machine only goes up and waits. Change the tool, touch of
 
 You choose between the two with **M6 script** in the panel *Scripts & Macros*.
 
+## Typed in the MDI line
+
+`T2 M6` in the MDI line changes the tool in the same way, but **the program does not start** afterwards, and it stays on its line. Without the script the button in the bar is called **TOOL T2 READY**. **CYCLE START** is locked until then.
+
 warning: Wait until the spindle has really stopped before you reach for the tool. Take the probe clip and the plate away before you go on.
+
+tip: You can jog and probe while the machine waits. **STOP JOG** and **ABORT SCRIPT** end only that move, the tool change goes on waiting.
 
 see: tools/change, tools/table, program/scripts

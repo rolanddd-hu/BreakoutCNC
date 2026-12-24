@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
     // Off unless the settings file says otherwise: slowing down on curves changes the cut and locks the THC anti-dive
     saved_settings.machine.limit_curve_speed = false;
     saved_settings.machine.scripting.home_script_path = "scripts/cut/home_all.lua";
+    saved_settings.machine.scripting.macro_buttons = core::ScriptingConfig::cutMacroButtons();
     bool had_saved_settings = config::SettingsManager::loadFromFile(settings_file, saved_settings);
     if (!had_saved_settings && !fake_board) {
         // Fallback to legacy settings file if present
@@ -393,14 +394,25 @@ int main(int argc, char** argv) {
 
         ImGui::SameLine();
 
+        // In a window too narrow for all three columns the center and right columns scroll sideways. The left column with
+        // the E-stop always stays in view.
+        constexpr float kMinCenterColW = 340.0f;
+        const float columns_w   = kMinCenterColW + spacing_x + right_col_w;
+        const bool  scroll_cols = !minimal_layout && ImGui::GetContentRegionAvail().x < columns_w;
+        if (scroll_cols) {
+            ImGui::SetNextWindowContentSize(ImVec2(columns_w, 0.0f));
+            ImGui::BeginChild("##PlasmaColumnsScroll", ImVec2(0.0f, workspace_h), false,
+                              ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        }
+        const float columns_h = scroll_cols ? ImGui::GetContentRegionAvail().y : workspace_h;
         const float center_col_w = minimal_layout
                                        ? ImGui::GetContentRegionAvail().x
-                                       : std::max(200.0f, ImGui::GetContentRegionAvail().x - right_col_w - spacing_x);
+                                       : std::max(kMinCenterColW, ImGui::GetContentRegionAvail().x - right_col_w - spacing_x);
 
         static bool s_plasma_lua_open = saved_settings.ui.header_lua_open;
 
         // Center Column: Toolpath Viewport + G-Code Panel + Lua Scripting Deck (Full View Only)
-        ImGui::BeginChild("##PlasmaCenterCol", ImVec2(center_col_w, workspace_h), false);
+        ImGui::BeginChild("##PlasmaCenterCol", ImVec2(center_col_w, columns_h), false);
         {
             const float lua_reserved_h = minimal_layout
                                              ? 0.0f
@@ -413,14 +425,14 @@ int main(int argc, char** argv) {
                 gcode_h = gcode_panel.calculateDesiredHeight(0.0f, false, 8);
             } else {
                 const float target_gcode_ratio = s_plasma_lua_open ? 0.28f : 0.38f;
-                const float max_gcode_h = std::clamp(workspace_h * target_gcode_ratio, 160.0f, workspace_h - 220.0f);
+                const float max_gcode_h = std::clamp(columns_h * target_gcode_ratio, 160.0f, std::max(160.0f, columns_h - 220.0f));
                 gcode_h = gcode_panel.calculateDesiredHeight(max_gcode_h, false);
             }
 
             // Viewport takes all remaining vertical space up to the top title bar
             const float viewport_h = minimal_layout
-                                         ? std::max(120.0f, workspace_h - gcode_h - spacing_y)
-                                         : std::max(120.0f, workspace_h - gcode_h - lua_reserved_h - spacing_y * 2.0f);
+                                         ? std::max(120.0f, columns_h - gcode_h - spacing_y)
+                                         : std::max(120.0f, columns_h - gcode_h - lua_reserved_h - spacing_y * 2.0f);
 
             ImGui::BeginChild("##PlasmaViewport", ImVec2(0.0f, viewport_h), true);
             viewport.render(segments, telemetry, parse_res.bbox_min_mm, parse_res.bbox_max_mm, &controller);
@@ -486,7 +498,7 @@ int main(int argc, char** argv) {
         // Right Column: Settings & Configuration Deck (Completely hidden in MINIMAL view)
         if (!minimal_layout) {
             ImGui::SameLine();
-            ImGui::BeginChild("##PlasmaRightCol", ImVec2(right_col_w, workspace_h), false, ImGuiWindowFlags_NoScrollbar);
+            ImGui::BeginChild("##PlasmaRightCol", ImVec2(right_col_w, columns_h), false, ImGuiWindowFlags_NoScrollbar);
             {
                 settings_search.renderField(); // Above the scrolling part, so it stays in view
                 ImGui::BeginChild("##PlasmaSettingsScroll", ImVec2(0.0f, 0.0f), true);
@@ -1666,6 +1678,7 @@ int main(int argc, char** argv) {
             }
             ImGui::EndChild(); // ##PlasmaRightCol
         } // if (!minimal_layout)
+        if (scroll_cols) ImGui::EndChild(); // ##PlasmaColumnsScroll
 
         // Exit Confirmation Modal when cycle is active
         if (show_exit_confirm_modal) {

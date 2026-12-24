@@ -18,7 +18,7 @@ They are in the folder `scripts` next to the application, sorted by machine:
 
 = scripts/mill | Tool change, homing, warm-up, parking and all probing routines of BreakoutMill
 = scripts/cut | Homing, touching off the sheet and the offset of a laser pointer
-= scripts/macros | Scripts for your own M codes: `M100` in the MDI line runs `M100.lua`. The two that are there switch a clamp on OUT2.
+= scripts/macros | Scripts for your own M codes: `M100` in the MDI line runs `M100.lua`. The two that are there switch a clamp on OUT2. Set OUT2 to **Custom output** first (*Outputs*).
 
 tip: Copy a script before you change it, and keep the copy under another name. An update of the application can replace the original.
 

@@ -19,8 +19,12 @@
 #include "core/util/png_decode.h"
 #include "core/util/utf8_path.h"
 #include "core/config/settings_manager.h"
+#include "core/config/mach3_xml_importer.h"
+#include "core/board/grbl/grbl_messages.h"
 #include "core/scripting/script_path_helper.h"
 #include "core/gcode/gcode_parser.h"
+#include "gcode_reference.h"
+#include "virtual_workpiece.h"
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -47,8 +51,8 @@
 
 namespace {
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0}; // Some tests run several machines side by side
+std::atomic<int> g_failures{0};
 
 #define CHECK(cond)                                                                              \
     do {                                                                                         \
@@ -227,6 +231,50 @@ void testScriptsUseOnlyTheApi() {
     }
 }
 
+// What a script gives the program is checked: 0/0 became an offset, 0 switched the spindle on, tool 65537 was tool 1, and a
+// zero refused because the machine moved went unnoticed
+void testScriptArguments() {
+    std::cout << "[Scripts] Wrong values are errors, 0 means off, a refused zero stops the script\n";
+    rnr::core::RnRController c;
+    auto cfg = c.getConfig();
+    cfg.is_mill = true;
+    cfg.probe.probe_pin = 5;
+    c.applyConfig(cfg);
+    CHECK(c.resetFromEStop());
+    rnr::scripting::ScriptRunner runner(&c);
+    std::string err;
+    for (const char* wrong : {"cnc.set_work_pos('X', 0/0)", "cnc.set_work_pos('X', math.huge)", "cnc.set_feed_override(0/0)", "cnc.probe('Z', 0/0, 100)",
+                              "cnc.probe('Z', -5, 0)", "cnc.probe('Z', -5, 0/0)", "cnc.set_output(5, true)", "cnc.set_output(1, 'off')",
+                              "cnc.get_output(0)", "cnc.get_input(13)", "cnc.set_spindle('off')", "cnc.measure_tool_length(65537)",
+                              "cnc.get_tool_length(-1)", "cnc.wait_idle(0/0)", "cnc.input_number('a', 'b', 0/0)"}) {
+        const bool refused = !runner.runStringBlocking(wrong, &err);
+        CHECK(refused);
+        if (!refused) std::cout << "  accepted: " << wrong << "\n";
+    }
+    CHECK(c.getTelemetry().feed_override_pct == 100.0f && std::isfinite(c.getTelemetry().work_offset_mm[0]));
+    CHECK(runner.runStringBlocking("cnc.set_spindle(true); assert(cnc.is_spindle_on()); cnc.set_spindle(0); assert(not cnc.is_spindle_on())", &err));
+    CHECK(runner.runStringBlocking("cnc.set_output(3, 1); assert(cnc.get_output(3)); cnc.set_output(3, 0); assert(not cnc.get_output(3))", &err));
+    std::thread user([&] { // Presses OK
+        rnr::scripting::PromptRequest req;
+        if (waitUntil([&] { return runner.pendingPrompt(req); }, 5000)) runner.submitPromptResponse("OK", req.input_default);
+    });
+    CHECK(runner.runStringBlocking("assert(cnc.input_number('a', 'b', 1234.5678) == 1234.5678)", &err));
+    user.join();
+    CHECK(!runner.runStringBlocking("cnc.gcode('G1 X5 F600'); cnc.zero_axis('X')", &err));
+    CHECK(err.find("the machine is moving") != std::string::npos);
+    CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::Idle; }, 5000));
+    CHECK(runner.runStringBlocking("cnc.zero_axis('X'); cnc.set_work_pos('Y', 12.5); assert(math.abs(cnc.get_work_pos().y - 12.5) < 0.001)", &err));
+    // Nearly 1.6 s with a coarse system clock: every 10 ms were waited for on their own
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(runner.runStringBlocking("cnc.sleep_ms(1000)", &err));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    CHECK(s >= 0.999 && s < 1.3);
+    // A typing error that would take days: all of the move was planned at once, which took all memory
+    CHECK(!c.executeMdiCommand("G1 X99999999 F1") && !c.executeMdiCommand("G4 P9000000"));
+    CHECK(c.getTelemetry().active_fault_message.find("hours") != std::string::npos);
+    CHECK(c.getTelemetry().state == ControllerState::Idle);
+}
+
 // A4: an unknown axis is an error, not X
 void testA4Axis() {
     std::cout << "[A4] Lua axis arguments are checked\n";
@@ -317,9 +365,170 @@ void testA9RestState() {
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     c.cancelSurfaceProbing();
     CHECK(waitUntil([&] { return !c.getTelemetry().surface_probing_active; }, 5000));
+    CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::ToolChangeHold; }, 3000)); // Once the axes rest
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const auto t = c.getTelemetry();
     CHECK(t.state == ControllerState::ToolChangeHold);
     CHECK(t.pending_tool_number == 2);
+}
+
+// A tool change typed in the MDI field ends with the new tool in place. It must never start the loaded program: the M6
+// script and Cycle Start both ended a tool change by starting the job, also when no program had asked for it.
+void testTypedToolChange() {
+    std::cout << "[M6] A typed tool change does not start the loaded program\n";
+    const std::string program = "G21 G90\nG1 X5 F1500\nG1 X10\nG1 X15\nG1 X20\n";
+    const auto setup = [](rnr::core::RnRController& c, bool script) {
+        auto cfg = c.getConfig();
+        cfg.is_mill = true;
+        cfg.scripting.m6_script_enabled = script;
+        cfg.tool_change.move_to_park_xy = false;
+        c.applyConfig(cfg);
+        CHECK(c.resetFromEStop());
+    };
+    const auto idle = [](rnr::core::RnRController& c) {
+        return waitUntil([&] { return c.getTelemetry().state == ControllerState::Idle && !c.isScriptRunning(); }, 8000);
+    };
+    // Nothing starts by itself afterwards, and the program stays on its line
+    const auto staysIdle = [](rnr::core::RnRController& c, size_t line, size_t segment) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        bool ok = true;
+        while (ok && std::chrono::steady_clock::now() < until) {
+            const auto t = c.getTelemetry();
+            ok = t.state == ControllerState::Idle && std::abs(t.work_pos_mm[0]) < 1e-6 && t.active_gcode_line_index == line &&
+                 t.active_segment_index == segment;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const auto t = c.getTelemetry();
+        if (!ok) {
+            std::cout << "  state " << static_cast<int>(t.state) << ", X " << t.work_pos_mm[0] << ", line " << t.active_gcode_line_index
+                      << " (was " << line << "), segment " << t.active_segment_index << " (was " << segment << ")\n";
+        }
+        return ok && t.current_tool_number == 2 && t.pending_tool_number == 0;
+    };
+
+    for (const bool script : {true, false}) {
+        rnr::core::RnRController c;
+        setup(c, script);
+        CHECK(c.loadGCodeString(program));
+        c.setNextGCodeLine(3);
+        const auto before = c.getTelemetry();
+        CHECK(before.active_gcode_line_index == 3);
+        CHECK(c.executeMdiCommand("T2 M6"));
+        if (script) {
+            CHECK(waitUntil([&] { return c.getTelemetry().has_script_prompt; }, 8000));
+            CHECK(c.getTelemetry().state == ControllerState::ToolChangeHold);
+            c.submitScriptPromptResponse("T2 already probed");
+        } else {
+            CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::ToolChangeHold; }, 8000));
+            c.startJob(); // The button in the bar and Cycle Start: the tool is in
+        }
+        CHECK(idle(c));
+        CHECK(staysIdle(c, before.active_gcode_line_index, before.active_segment_index));
+        // The next Cycle Start is an ordinary one, from the line that was set
+        c.startJob();
+        CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::RunningGCode; }, 2000));
+        CHECK(c.getTelemetry().active_segment_index >= before.active_segment_index);
+        CHECK(waitUntil([&] { const auto t = c.getTelemetry(); return t.state == ControllerState::Idle && std::abs(t.work_pos_mm[0] - 20.0) < 1e-3; }, 15000));
+    }
+    {
+        // Without a program the change can be confirmed too
+        rnr::core::RnRController c;
+        setup(c, false);
+        CHECK(c.executeMdiCommand("T2 M6"));
+        CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::ToolChangeHold; }, 8000));
+        c.startJob();
+        CHECK(idle(c));
+        CHECK(c.getTelemetry().current_tool_number == 2);
+    }
+    for (const bool script : {true, false}) {
+        // A change the program asked for still continues the program. Another one typed meanwhile is refused.
+        rnr::core::RnRController c;
+        setup(c, script);
+        CHECK(c.loadGCodeString("G21 G90\nG1 X5 F1500\nT2 M6\nG1 X10\n"));
+        c.startJob();
+        CHECK(waitUntil([&] {
+            const auto t = c.getTelemetry();
+            return t.state == ControllerState::ToolChangeHold && (!script || t.has_script_prompt);
+        }, 10000));
+        const auto held = c.getTelemetry();
+        CHECK(!c.executeMdiCommand("T3 M6"));
+        CHECK(c.getTelemetry().active_fault_message.find("tool change") != std::string::npos);
+        CHECK(c.getTelemetry().pending_tool_number == 2);
+        CHECK(c.getTelemetry().active_segment_index == held.active_segment_index);
+        if (script) c.submitScriptPromptResponse("T2 already probed");
+        else c.startJob();
+        CHECK(waitUntil([&] { const auto t = c.getTelemetry(); return t.state == ControllerState::Idle && std::abs(t.work_pos_mm[0] - 10.0) < 1e-3; }, 15000));
+        CHECK(c.getTelemetry().current_tool_number == 2);
+    }
+}
+
+// M6 Mode "Auto Toolchanger" and "Ignore M6" on the RNR board, and the tool the readout shows
+void testToolChangeModes() {
+    std::cout << "[M6] Auto toolchanger, ignored M6, and the tool in the spindle\n";
+    const std::string program = "G21 G90\nM3 S1000\nG1 X5 F1500\nT2 M6\nM3\nG1 X10\n";
+    const std::string script = (std::filesystem::temp_directory_path() / "breakout_test_atc.lua").string();
+    { std::ofstream(script) << "cnc.gcode('G90 G1 Z3 F1500')\ncnc.wait_idle()\nreturn true\n"; }
+    struct Case { rnr::core::ToolChangeMode mode; bool script; };
+    for (const Case k : {Case{rnr::core::ToolChangeMode::IgnoreM6, true}, Case{rnr::core::ToolChangeMode::AutoAtc, false},
+                         Case{rnr::core::ToolChangeMode::AutoAtc, true}}) {
+        for (const bool typed : {false, true}) {
+            rnr::core::RnRController c;
+            auto cfg = c.getConfig();
+            cfg.is_mill = true;
+            cfg.spindle_ramp_up_s = 0.1;
+            cfg.tool_change.mode = k.mode;
+            cfg.tool_change.atc_dwell_seconds = 0.6;
+            cfg.scripting.m6_script_enabled = k.script;
+            cfg.scripting.m6_script_path = script;
+            c.applyConfig(cfg);
+            CHECK(c.resetFromEStop());
+            c.selectToolInSpindle(7);
+            if (typed) {
+                CHECK(c.executeMdiCommand("M3 S1000"));
+                CHECK(c.executeMdiCommand("T2 M6"));
+            } else {
+                CHECK(c.loadGCodeString(program));
+                c.startJob();
+            }
+            bool held = false, off = false;
+            const double end_x = typed ? 0.0 : 10.0;
+            const bool runs_script = k.mode == rnr::core::ToolChangeMode::AutoAtc && k.script;
+            const double end_z = (runs_script && typed) ? 3.0 : 0.0; // The program goes back to its own height
+            double top_z = 0.0;
+            const int tool = (typed && k.mode == rnr::core::ToolChangeMode::IgnoreM6) ? 7 : 2;
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            const bool done = waitUntil([&] {
+                const auto t = c.getTelemetry();
+                held = held || (t.state == ControllerState::ToolChangeHold && !runs_script);
+                top_z = std::max(top_z, t.work_pos_mm[2]);
+                off = off || (!t.torch_or_spindle_on && t.state != ControllerState::Idle && (typed || t.work_pos_mm[0] > 4.999));
+                return t.state == ControllerState::Idle && !c.isScriptRunning() && std::abs(t.work_pos_mm[0] - end_x) < 1e-3 &&
+                       std::abs(t.work_pos_mm[2] - end_z) < 1e-3 && t.current_tool_number == tool;
+            }, 8000);
+            CHECK(done);
+            CHECK(!held);
+            CHECK((top_z > 2.9) == runs_script);
+            CHECK(off == (k.mode == rnr::core::ToolChangeMode::AutoAtc));
+            if (!done || held) {
+                const auto t = c.getTelemetry();
+                std::cout << "  mode " << static_cast<int>(k.mode) << ", script " << k.script << ", typed " << typed << ": state "
+                          << static_cast<int>(t.state) << ", X " << t.work_pos_mm[0] << ", Z " << t.work_pos_mm[2] << ", tool "
+                          << t.current_tool_number << ", " << t.active_fault_message << "\n";
+            }
+        }
+    }
+    {
+        // A program without a tool change does not say which tool is in the spindle
+        rnr::core::RnRController c;
+        CHECK(c.resetFromEStop());
+        c.selectToolInSpindle(3);
+        CHECK(c.loadGCodeString("G21 G90\nG1 X5 F1500\nG1 X10\n"));
+        c.startJob();
+        CHECK(waitUntil([&] { const auto t = c.getTelemetry(); return t.state == ControllerState::Idle && std::abs(t.work_pos_mm[0] - 10.0) < 1e-3; }, 8000));
+        CHECK(c.getTelemetry().current_tool_number == 3);
+    }
+    std::error_code ec;
+    std::filesystem::remove(script, ec);
 }
 
 // A10: a refused MDI line changes nothing (no work offset switch)
@@ -497,12 +706,14 @@ void testP2MachineTargetTable() {
     const auto inc = rnr::gcode::GCodeParser::parse("G21\nG53 G0 Z-10\nG91 G0 Z2 X1\nG90\n");
     CHECK(!inc.hasErrors() && inc.machine_targets.size() == 2);
     CHECK(inc.machine_targets[1].axes_mask == 0x04 && inc.machine_targets[1].mm[2] == -8.0);
-    // A drilling cycle after G28 Z0: the XY move stays at the machine height, then Z goes to R
+    // A drilling cycle after G28 Z0: up to R if that is higher, the XY move at that height, then Z goes to R
     const auto drill = rnr::gcode::GCodeParser::parse("G21 G90\nG28 G91 Z0\nG90\nG81 X10 Y10 Z-2 R1 F100\nG80\n");
     CHECK(!drill.hasErrors());
-    CHECK(drill.segments.size() >= 4);
-    CHECK(drill.segments[1].hasMachineTarget() && drill.segments[1].end_xyza_mm[0] == 10.0); // XY at machine Z0
-    CHECK(!drill.segments[2].hasMachineTarget() && drill.segments[2].end_xyza_mm[2] == 1.0); // to the R plane
+    CHECK(drill.segments.size() >= 5);
+    CHECK(drill.segments[1].hasMachineTarget() && drill.segments[1].end_xyza_mm[0] == 0.0);
+    CHECK(drill.machine_targets[drill.segments[1].machine_target].z_floors.size() == 1);
+    CHECK(drill.segments[2].hasMachineTarget() && drill.segments[2].end_xyza_mm[0] == 10.0); // XY at machine Z0
+    CHECK(!drill.segments[3].hasMachineTarget() && drill.segments[3].end_xyza_mm[2] == 1.0); // to the R plane
 
     // A frame that does not carry the table: not resolvable, the program check blocks the start
     auto prog = std::make_shared<const rnr::gcode::ParseResult>(r);
@@ -549,6 +760,116 @@ std::string mutateValue(const std::string& key, const std::string& v) {
     }
     (void)key;
     return v + "x";
+}
+
+// Damaged files and lines: a number that cannot be (nan, 1e308, a lost decimal point) must not get into the motion code.
+// G83 with such a depth filled the memory while the program was read
+void testDamagedNumbers() {
+    std::cout << "[Damaged] Impossible numbers in programs, settings, Mach3 profiles and board messages\n";
+    using rnr::gcode::GCodeParser;
+    for (const char* line : {"G83 X1 Y1 Z-999999 R1 Q0.2 F100", "G73 X1 Z-99999999 R1 Q0.1 F100", "G1 X999999999999 F100", "G0 Z-99999999",
+                             "G1 X5 F99999999999", "G92 X999999999999999999999", "G2 X10 Y0 I99999999999 J0 F100", "G4 P999999999999"}) {
+        const auto r = GCodeParser::parse(std::string("G21 G90\nG0 X0 Y0 Z5\n") + line + "\nG0 X1\n");
+        CHECK(r.errors.size() == 1 && r.errors[0].line == 2 && r.segments.size() < 8);
+        if (r.errors.size() != 1) std::printf("  %s: %zu errors\n", line, r.errors.size());
+    }
+    // Large, but possible
+    CHECK(GCodeParser::parse("O99999999\nN123456789 G21 G90\nG83 X1 Y1 Z-300 R1 Q0.2 F100\nG80\nG4 P3600\nM30\n").errors.empty());
+
+    const auto sane = [](const rnr::core::MachineConfig& c) {
+        bool ok = true;
+        const auto within = [&](double v, double limit) { ok = ok && std::isfinite(v) && std::abs(v) <= limit; };
+        for (const auto& a : c.axes) {
+            for (double v : {a.steps_per_mm, a.max_velocity_mm_s, a.acceleration_mm_s2, a.deceleration_mm_s2, a.homing_feed_mm_min}) {
+                within(v, 1e6);
+                ok = ok && v > 0.0;
+            }
+            for (double v : {a.homing_max_travel_mm, a.home_pulloff_mm, a.soft_limit_min_mm, a.soft_limit_max_mm}) within(v, 1e6);
+        }
+        for (const auto& offset : c.workspace_offsets_mm) for (double v : offset) within(v, 1e6);
+        for (double v : {c.probe.plate_thickness_mm, c.probe.fast_feed_mm_min, c.probe.max_travel_mm, c.probe.retract_mm,
+                         c.tool_change.safe_z_mm, c.tool_change.park_x_mm, c.laser.framing_speed_mm_min, c.thc.z_max_mm}) within(v, 1e6);
+        for (const auto& [number, tool] : c.tool_table.tools) { within(tool.length_mm, 1e3); within(tool.diameter_mm, 1e6); }
+        return ok;
+    };
+    // Every decimal number of a settings file in turn: the value is left out, the rest is loaded
+    const std::string path = "test_damaged_numbers.ini";
+    rnr::config::PersistentSettings good;
+    good.machine.tool_table.tools[3].length_mm = 12.5;
+    good.machine.workspace_offsets_mm[1] = {1.5, 2.5, 3.5, 0.0};
+    good.machine.axes[2].steps_per_mm = 321.0;
+    CHECK(rnr::config::SettingsManager::saveToFile(path, good));
+    std::vector<std::string> lines;
+    { std::ifstream f(path); for (std::string l; std::getline(f, l);) lines.push_back(l); }
+    std::filesystem::remove(path + ".bak");
+    int tried = 0, bad = 0;
+    for (const char* value : {"nan", "-inf", "1e308", "-1e308", "4294967296", "-4294967296"}) {
+        std::ofstream f(path);
+        for (const auto& l : lines) {
+            const size_t eq = l.find(" = ");
+            const bool number = eq != std::string::npos && l.find_first_not_of("0123456789.-;", eq + 3) == std::string::npos && l.size() > eq + 3;
+            f << (number && l.rfind("complete", 0) != 0 ? l.substr(0, eq + 3) + value : l) << "\n";
+            tried += number;
+        }
+        f.close();
+        rnr::config::PersistentSettings read;
+        rnr::config::SettingsManager::loadFromFile(path, read);
+        rnr::core::MachineController c(nullptr, false);
+        c.applyConfig(read.machine);
+        const auto& ui = read.ui;
+        bad += !sane(c.getConfig()) || !sane(read.machine) || ui.window_width < 800 || ui.window_height < 600 || ui.window_width > 16384;
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".bak");
+    CHECK(tried > 400);
+    CHECK(bad == 0);
+
+    const std::string xml = "<profile><Preferences><Units>0</Units><Steps0>1e400</Steps0><Steps1>-1e308</Steps1><Steps2>nan</Steps2>"
+                            "<Vel0>1e308</Vel0><Acc0>1e308</Acc0><M0Max>1e308</M0Max><M0Min>-1e308</M0Min><M1Max>999999999999999999999</M1Max>"
+                            "<M2Min>-1e300</M2Min></Preferences></profile>";
+    const auto report = rnr::config::Mach3XmlImporter::importFromString(xml, rnr::core::MachineConfig{});
+    rnr::core::MachineController c(nullptr, false);
+    c.applyConfig(report.migrated_config);
+    CHECK(sane(c.getConfig()));
+
+    rnr::core::RnRController typed;
+    CHECK(typed.resetFromEStop());
+    for (const char* line : {"G92 Z999999999999999999999", "G10 L2 P1 X99999999999", "G43 H99999999999", "G1 X5 F999999999999"}) {
+        CHECK(!typed.executeMdiCommand(line));
+        CHECK(typed.getTelemetry().active_fault_message.find("too large") != std::string::npos);
+    }
+    CHECK(typed.getTelemetry().work_offset_mm == (std::array<double, 4>{}));
+
+    // A work offset that is too large is refused as a whole, wherever it comes from
+    const auto refused = [&](const char* what, const std::function<void()>& set) {
+        typed.setWorkspaceOffset(0, {1.0, 2.0, 3.0, 4.0});
+        set();
+        const auto t = typed.getTelemetry();
+        const bool ok = t.workspace_offsets_mm[0] == (std::array<double, 4>{1.0, 2.0, 3.0, 4.0}) &&
+                        t.active_fault_message.find("too large") != std::string::npos;
+        CHECK(ok);
+        if (!ok) std::printf("  %s: X%g, %s\n", what, t.workspace_offsets_mm[0][0], t.active_fault_message.c_str());
+    };
+    refused("dialog", [&] { typed.setWorkspaceOffset(0, {5.0, 5.0, 999999999.0, 5.0}); });
+    refused("one axis", [&] { typed.setWorkspaceOffsetAxis(0, rnr::core::Axis::X, -2e6); });
+    refused("position", [&] { typed.setWorkPosition(rnr::core::Axis::Y, 2e6); });
+    refused("G10", [&] { CHECK(!typed.executeMdiCommand("G10 L2 P1 X7 Y2000000")); });
+    refused("G92", [&] { CHECK(!typed.executeMdiCommand("G92 X7 Y2000000")); });
+    typed.setWorkspaceOffset(0, {-1e6, 1e6, 0.0, 0.0});
+    CHECK(typed.getTelemetry().workspace_offsets_mm[0] == (std::array<double, 4>{-1e6, 1e6, 0.0, 0.0}));
+
+    // A file name that is not UTF-8 ended the program (Windows)
+    std::error_code ec;
+    for (const char* name : {"a\x97" "b.nc", "\xED\xA0\x80.nc", "\xF4\xBF\xBF\xBF", "\xC3"}) {
+        CHECK(!std::filesystem::exists(rnr::util::pathFromUtf8(name), ec));
+        CHECK(rnr::scripting::resolveScriptPath(name).empty());
+    }
+
+    using rnr::board::grbl::parseLine;
+    auto m = parseLine("<Idle|MPos:1.000,nan,3.000|FS:inf,0|WCO:1.000,inf,0.000>");
+    CHECK(m.status.axes_reported == 1 && m.status.mpos[0] == 1.0 && !m.status.has_wco && m.status.feed == 0.0);
+    m = parseLine("[PRB:1.000,1e308,3.000:1]");
+    CHECK(m.value_count == 1 && m.position[1] == 0.0);
 }
 
 void testM5SettingsRoundTrip() {
@@ -637,6 +958,7 @@ public:
         c.accesses_real_hardware = false;
         return c;
     }
+    std::atomic<bool> homing_setup{false}; // Set up for homing: limit switches on the input of a home switch are ignored
     bool open() override { open_ = true; return true; }
     void close() override { open_ = false; }
     bool isOpen() const override { return open_; }
@@ -651,18 +973,21 @@ public:
         run();
         out = {};
         out.motion_active = armed_;            // Like the real board: set whenever it is armed, not only while moving
-        out.ack_seq = seq_;
+        const auto answered = std::chrono::steady_clock::now() - std::chrono::milliseconds(late_ack_ms.load());
+        while (!unanswered_.empty() && unanswered_.front() <= answered) unanswered_.pop_front();
+        out.ack_seq = static_cast<uint16_t>(seq_ - unanswered_.size());
         out.live_steps = steps_;
         out.latched_steps = latch_follows ? steps_ : latched_.value_or(std::array<int32_t, 4>{});
         if (probe_stuck || (contact() && (contact_reports < 0 || reports_in_contact_++ < contact_reports))) {
             out.inputs_bitmask |= 1u << 4; // IN5
         }
+        if (switches) out.inputs_bitmask |= switches(travelledLocked());
         if (!contact()) reports_in_contact_ = 0;
         return true;
     }
-    void configure(const rnr::core::MachineConfig&, bool) override {}
+    void configure(const rnr::core::MachineConfig&, bool homing) override { homing_setup = homing; }
     void emergencyStop() override { std::lock_guard<std::mutex> lock(m_); armed_ = false; closeRun(); }
-    void clearEmergencyStop() override { std::lock_guard<std::mutex> lock(m_); armed_ = true; steps_ = {}; closeRun(); }
+    void clearEmergencyStop() override { std::lock_guard<std::mutex> lock(m_); armed_ = true; cleared_ = travelledLocked(); steps_ = {}; closeRun(); }
     void cancelMotion() override { std::lock_guard<std::mutex> lock(m_); run(); closeRun(); }
     void setOutputs(uint8_t mask, bool) override { std::lock_guard<std::mutex> lock(m_); torch(mask); }
     void setOutputsAfterMotion(uint8_t mask, bool) override {
@@ -697,9 +1022,11 @@ public:
             if (std::chrono::steady_clock::now() - contact_at_ < std::chrono::milliseconds(30)) ++after_contact;
         }
         ++seq_;
+        unanswered_.push_back(now);
         if (out_seq) *out_seq = seq_;
         return true;
     }
+    std::atomic<int> late_ack_ms{0}; // Every slice is acknowledged this long after it was sent
     // Set before connecting: slices take their 25 ms and are acknowledged when they are buffered, as on the real board
     bool real_time = false;
     void run() {
@@ -722,6 +1049,7 @@ public:
         if (torch_ && slice.delta_steps == std::array<int32_t, 4>{}) ++still_torch_slices;
         const auto before = steps_;
         for (int a = 0; a < 4; ++a) steps_[a] += slice.delta_steps[a];
+        if (steps_ != before) trail_.push_back(steps_);
         if (const auto trip = tripZ(); trip && z_before > *trip && steps_[2] <= *trip) {
             latched_ = steps_;
             (*latched_)[2] = *trip; // Latched where the switch tripped; Z runs on a little
@@ -729,6 +1057,11 @@ public:
         if (insidePart(steps_) && !insidePart(before)) {
             if (!probing_) ++crashes; // Drove into the workpiece in a move that is not a probe move
             latched_ = steps_;
+            for (int i = 1; solid && i < 64; ++i) { // Latched at the contact, not at the end of the slice
+                std::array<int32_t, 4> p = before;
+                for (int a = 0; a < 4; ++a) p[a] += static_cast<int32_t>(std::lround(slice.delta_steps[a] * i / 64.0));
+                if (insidePart(p)) { latched_ = p; break; }
+            }
         }
         if (probing_ && contact() && !probe_dead) {
             contact_at_ = std::chrono::steady_clock::now();
@@ -748,6 +1081,11 @@ public:
         pending_.clear();
     }
     std::array<int32_t, 4> steps() { std::lock_guard<std::mutex> lock(m_); return steps_; }
+    // Every place the axes were at, from the last restartTrail() on: a test that looks now and then misses some on a busy computer
+    std::vector<std::array<int32_t, 4>> trail() { std::lock_guard<std::mutex> lock(m_); return trail_; }
+    void restartTrail() { std::lock_guard<std::mutex> lock(m_); trail_.assign(1, steps_); }
+    std::array<int32_t, 4> travelled() { std::lock_guard<std::mutex> lock(m_); return travelledLocked(); } // Since the start: never cleared
+    std::function<uint16_t(const std::array<int32_t, 4>&)> switches; // Set before connecting: inputs that are on there (travelled steps)
     std::optional<int32_t> probe_trip_z_steps; // Set before connecting: the probe switch (IN5) trips at this Z
     std::atomic<int32_t> second_sheet_from_x{INT32_MAX}, second_trip_z{0}; // Another height from this X on
     std::atomic<bool> probe_dead{false}, probe_stuck{false};
@@ -761,6 +1099,7 @@ public:
     std::optional<std::array<int32_t, 4>> part; // Set before connecting
     std::optional<std::array<int32_t, 3>> hole; // The tip is inside a round hole: centre X, Y and radius in steps
     std::atomic<int> crashes{0};
+    std::function<bool(const std::array<int32_t, 4>&)> solid; // Set before connecting: any other shape, the tip touches it here
     bool latch_follows = false;                 // The "latched" position is only the present one
     int32_t part_top = INT32_MAX;               // The part is met only below this Z
     std::optional<int32_t> silent_stop_z;       // A probe move ends here, but no report ever shows why
@@ -773,12 +1112,19 @@ public:
     using OutputLog = std::vector<std::pair<std::chrono::steady_clock::time_point, uint8_t>>;
     OutputLog outputsLog() { std::lock_guard<std::mutex> lock(m_); return outputs_log_; }
 private:
+    std::array<int32_t, 4> travelledLocked() const {
+        auto t = cleared_;
+        for (size_t a = 0; a < 4; ++a) t[a] += steps_[a];
+        return t;
+    }
+    std::array<int32_t, 4> cleared_{};
     int reports_ = 0;
     HostWatch host_;
     std::chrono::steady_clock::time_point last_call_{}, silent_until_{}; // When the program last called, and last had not for long
     uint8_t last_outputs_ = 0;
     OutputLog outputs_log_;
     bool insidePart(const std::array<int32_t, 4>& s) const {
+        if (solid) return solid(s);
         if (hole) return std::hypot(double(s[0] - (*hole)[0]), double(s[1] - (*hole)[1])) >= (*hole)[2];
         return part && s[2] < part_top && s[0] >= (*part)[0] && s[0] <= (*part)[1] && s[1] >= (*part)[2] && s[1] <= (*part)[3];
     }
@@ -807,6 +1153,8 @@ private:
     std::chrono::steady_clock::time_point next_run_{};
     std::mutex m_;
     bool open_ = false, armed_ = false;
+    std::vector<std::array<int32_t, 4>> trail_;
+    std::deque<std::chrono::steady_clock::time_point> unanswered_; // When the slices not yet acknowledged were sent
     uint16_t seq_ = 0;
     std::array<int32_t, 4> steps_{};
 };
@@ -842,6 +1190,34 @@ void testFloatingHeadTouchOff() {
         CHECK(t.last_probe_hit);
         CHECK(std::abs(t.work_pos_mm[2] - 3.8) < 0.01);
         CHECK(std::abs(tip_above_sheet - 3.8) < 0.15); // The emulated input is read once per tick
+    }
+    {   // The same as a script (macro button). It set work Z to 3.2 mm whatever the head was, and lit the torch at the end
+        auto board = std::make_unique<RnrLikeBoard>();
+        auto* raw = board.get();
+        rnr::core::MachineController c(std::move(board), false);
+        auto cfg = c.getConfig();
+        cfg.is_mill = false;
+        cfg.operation_mode = rnr::core::OperationMode::Plasma;
+        cfg.require_homing = false;
+        cfg.probe.probe_pin = 5;
+        cfg.probe.floating_head_travel_mm = 5.0;
+        c.applyConfig(cfg);
+        raw->probe_trip_z_steps = static_cast<int32_t>(std::lround(kTripZ * cfg.axes[2].steps_per_mm));
+        CHECK(c.connect());
+        CHECK(waitUntil([&] { return c.getTelemetry().usb_connected; }, 2000));
+        CHECK(c.resetFromEStop());
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        c.runScriptFile("scripts/cut/m3_touch.lua", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(waitUntil([&] { return c.getTelemetry().state == ControllerState::Idle && !c.isScriptRunning(); }, 15000));
+        const auto t = c.getTelemetry();
+        const double tip_above_sheet = raw->steps()[2] / cfg.axes[2].steps_per_mm - (kTripZ + 5.0);
+        std::printf("  script: work Z %.3f, tip %.3f mm above the sheet %s\n", t.work_pos_mm[2], tip_above_sheet, t.active_fault_message.c_str());
+        CHECK(std::abs(t.work_pos_mm[2] - 3.8) < 0.01 && std::abs(tip_above_sheet - 3.8) < 0.15);
+        CHECK(raw->torchOnAt().empty() && !t.torch_or_spindle_on);
+        c.runScriptFile("scripts/mill/spindle_warmup.lua", true); // Refused: it would light the torch
+        CHECK(waitUntil([&] { return !c.isScriptRunning(); }, 3000));
+        CHECK(raw->torchOnAt().empty());
     }
     // Out-of-range values from a damaged settings file
     rnr::core::RnRController s;
@@ -1159,6 +1535,625 @@ struct ProbeRig {
     std::string text() { std::lock_guard<std::mutex> lock(log_mutex); return log; }
 };
 
+// What a program does not name stays where it is, as on every other control. The parser takes the start for X0 Y0 Z0: a
+// program beginning with "G0 X8 Y9" took Z to work zero as well, "G0 X0 Y0" was left out ("the tool is there already") and
+// the first plunge went across the workpiece, and G91 counted from zero
+struct StartRig : ProbeRig {
+    std::vector<std::array<double, 3>> seen; // Every place the axes were at since forget(), machine coordinates
+    StartRig() : ProbeRig([](rnr::core::MachineConfig& c, RnrLikeBoard& b) {
+        b.real_time = false;
+        c.start_lift_to_safe_z = false;
+        c.scripting.m6_script_enabled = false;
+        c.tool_change.mode = rnr::core::ToolChangeMode::IgnoreM6;
+    }) {}
+    void go(const std::string& mdi) {
+        CHECK(c->executeMdiCommand(mdi));
+        CHECK(idle(20000));
+    }
+    void forget() { board->restartTrail(); }
+    void watch(const std::function<bool()>& until) {
+        CHECK(waitUntil(until, 30000));
+        seen.clear();
+        for (const auto& p : board->trail()) seen.push_back({p[0] / cfg.axes[0].steps_per_mm, p[1] / cfg.axes[1].steps_per_mm, p[2] / cfg.axes[2].steps_per_mm});
+    }
+    void run(const std::string& program) {
+        CHECK(c->loadGCodeString(program));
+        start();
+    }
+    void start() {
+        forget();
+        c->startJob();
+        CHECK(t().state != ControllerState::Idle);
+        if (t().state == ControllerState::Idle) std::printf("  not started: %s\n", t().active_fault_message.c_str());
+        watch([&] { return t().state == ControllerState::Idle; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    bool isAt(double x, double y, double z) const {
+        const bool ok = std::abs(at(0) - x) < 0.02 && std::abs(at(1) - y) < 0.02 && std::abs(at(2) - z) < 0.02;
+        if (!ok) std::printf("  at X%.3f Y%.3f Z%.3f, not X%.3f Y%.3f Z%.3f\n", at(0), at(1), at(2), x, y, z);
+        return ok;
+    }
+    double lowest() const { double z = 1e9; for (const auto& p : seen) z = std::min(z, p[2]); return z; }
+};
+
+void testAxesNotNamed() {
+    std::cout << "[Program] Axes a program does not name stay where they are\n";
+    std::vector<std::thread> threads;
+    auto with = [&](const std::function<void(StartRig&)>& body) {
+        threads.emplace_back([body] {
+            StartRig r;
+            r.go("G0 X4 Y5 Z10");
+            body(r);
+            CHECK(r.readoutIsTrue());
+        });
+    };
+    with([](StartRig& r) { // Z is not named: it stays at 10
+        r.run("G21 G90\nG0 X8 Y9\nG1 X9 F1200\nM30\n");
+        CHECK(r.isAt(9, 9, 10) && r.lowest() > 9.98);
+        r.run("G21 G90\nG0 X5\nG2 X9 I2 F1200\nM30\n"); // An arc as well, and Y stays
+        CHECK(r.isAt(9, 9, 10) && r.lowest() > 9.98);
+    });
+    with([](StartRig& r) { // First to X0 Y0, then down
+        r.run("G21 G90\nG0 X0 Y0\nM3 S1000\nG1 Z-1 F1200\nG1 X5\nM30\n");
+        CHECK(r.isAt(5, 0, -1));
+        for (const auto& p : r.seen) CHECK(p[2] > 9.98 || std::abs(p[1]) < 0.02);
+    });
+    with([](StartRig& r) { // G91 counts from where the tool is, and again from there the next time
+        const std::string prog = "G21 G91\nG0 X2\nG1 Z-1 F1200\nG3 X2 Y2 J2\nG90 G0 Y3\nM30\n";
+        r.run(prog);
+        CHECK(r.isAt(8, 3, 9));
+        CHECK(std::any_of(r.seen.begin(), r.seen.end(), [](const auto& p) { return std::abs(p[0] - 8) < 0.05 && std::abs(p[1] - 7) < 0.05; }));
+        CHECK(!r.c->getProgram()->warnings.empty()); // The drawing cannot show where that will be
+        r.start();
+        CHECK(r.isAt(12, 3, 8));
+    });
+    with([](StartRig& r) { // Another work offset: only the named axes move, and Z is not taken along
+        r.c->setWorkspaceOffset(1, {1.0, 1.0, -6.0, 0.0});
+        r.run("G21 G90 G54\nG0 X4 Y6 Z10\nG55\nG0 X8 Y9\nG91 G0 X1\nM30\n");
+        CHECK(r.isAt(10, 10, 10) && r.lowest() > 9.98);
+        r.run("G21 G90 G54\nG0 X4 Y6 Z10\nG55\nG0 X8 Y9\nG0 Z10\nM30\n");
+        CHECK(r.isAt(9, 10, 4));
+    });
+    with([](StartRig& r) { // G92 at the start: the tool stands at the zero point of the program
+        r.run("G21 G90\nG92 X0 Y0 Z0\nG0 X3\nG1 Z-1 F1200\nG0 X0 Y1\nM30\n");
+        CHECK(r.isAt(4, 6, 9));
+        r.run("G21 G90\nG92 X0 Y0 Z0\nG0 X3\nG92.1\nG0 X1\nM30\n");
+        CHECK(r.isAt(1, 6, 9));
+    });
+    with([](StartRig& r) { // Stopped and started again: the G91 program goes on where it was, and so does Z
+        CHECK(r.c->loadGCodeString("G21 G91\nG0 X2\nG1 X6 F600\nG1 Y6 F600\nG1 X-6 F600\nM30\n"));
+        r.c->startJob();
+        CHECK(waitUntil([&] { return r.at(1) > 7.0; }, 20000));
+        r.c->stopJob();
+        CHECK(r.idle(5000));
+        CHECK(r.at(1) < 10.5);
+        r.go("G0 Z12"); // Lifted by hand, and Z is not in the program: it stays there
+        r.start();
+        CHECK(r.isAt(6, 11, 12));
+    });
+    for (auto& th : threads) th.join();
+}
+
+// G98 takes the drill back to the height it came from. After G53 G0 Z0 that was computed with the work offsets from
+// when the program was loaded: the usual order (load, then touch off) drove from hole to hole just above the workpiece
+void testDrillReturnHeight() {
+    std::cout << "[Program] G98 returns to the height before the cycle\n";
+    std::vector<std::thread> threads;
+    auto with = [&](const std::function<void(StartRig&)>& body) {
+        threads.emplace_back([body] {
+            StartRig r;
+            r.go("G0 X4 Y5 Z-2");
+            body(r);
+            CHECK(r.readoutIsTrue());
+        });
+    };
+    auto travels = [](const StartRig& r, double z) { // Between the holes at X2 and X6
+        bool ok = true;
+        for (const auto& p : r.seen) if (p[0] > 2.1 && p[0] < 5.9 && p[1] < 0.5) ok = ok && std::abs(p[2] - z) < 0.02;
+        return ok;
+    };
+    with([&](StartRig& r) {
+        CHECK(r.c->loadGCodeString("G21 G90\nG53 G0 Z0\nG0 X2 Y0\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nG0 Y3\nM30\n"));
+        r.c->setWorkspaceOffset(0, {0.0, 0.0, -12.0, 0.0}); // Z touched off after loading
+        r.start();
+        CHECK(travels(r, 0.0));
+        CHECK(r.isAt(6, 3, 0));
+        CHECK(std::abs(r.lowest() + 13.0) < 0.02);
+    });
+    with([&](StartRig& r) { // Z not named before the first hole: it stands at -2, above the R plane at -11...
+        r.c->setWorkspaceOffset(0, {0.0, 0.0, -12.0, 0.0});
+        r.run("G21 G90\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nM30\n");
+        CHECK(travels(r, -2.0) && r.isAt(6, 0, -2));
+    });
+    with([&](StartRig& r) { // ...or below it: then never lower than the R plane
+        r.run("G21 G90\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nM30\n");
+        CHECK(travels(r, 1.0) && r.isAt(6, 0, 1));
+        for (const auto& p : r.seen) CHECK(p[2] > 0.98 || std::abs(p[0] - 4) < 0.02 || std::abs(p[0] - 2) < 0.02 || std::abs(p[0] - 6) < 0.02);
+    });
+    with([&](StartRig& r) { // Another work offset, 6 mm lower: back to the height from G54
+        r.c->setWorkspaceOffset(1, {0.0, 0.0, -6.0, 0.0});
+        r.run("G21 G90 G54\nG0 X0 Y0 Z5\nG55\nG98 G81 X2 Y0 Z-1 R1 F1200\nX6\nG80\nM30\n");
+        CHECK(travels(r, 5.0) && r.isAt(6, 0, 5));
+    });
+    for (auto& th : threads) th.join();
+}
+
+// Random programs, read a second time by other code (gcode_reference.h)
+void testProgramsReadTwice() {
+    std::cout << "[Program] 4000 random programs, against a second reading of G-code\n";
+    int shown = 0;
+    for (uint64_t seed = 1; seed <= 4000; ++seed) {
+        std::string program;
+        const std::string difference = gcode_reference::compare(seed, &program);
+        CHECK(difference.empty());
+        if (!difference.empty() && shown++ < 3) std::cout << "  program " << seed << ": " << difference << "\n" << program;
+    }
+}
+
+// A program without G54 ... G59 runs in the work offset that is active, as the manual says. It always ran in G54
+void testProgramInTheActiveOffset() {
+    std::cout << "[Program] A program without G54 ... G59 runs in the active work offset\n";
+    StartRig r;
+    r.c->setWorkspaceOffset(1, {3.0, 1.0, -2.0, 0.0});
+    r.c->selectWorkspace(1);
+    r.run("G21 G90\nG0 X5 Y5 Z5\nM30\n");
+    CHECK(r.isAt(8, 6, 3));
+    CHECK(r.t().active_workspace == 1);
+    r.run("G21 G90 G54\nG0 X5 Y5 Z5\nM30\n");
+    CHECK(r.isAt(5, 5, 5));
+    CHECK(r.t().active_workspace == 0);
+    // It goes on in another one: the next run begins where this one began
+    r.c->setWorkspaceOffset(2, {0.0, 0.0, 1.0, 0.0});
+    r.c->selectWorkspace(1);
+    r.run("G21 G90\nG0 X5 Y5 Z5\nG56 G0 X1 Y1 Z1\nM30\n");
+    CHECK(r.isAt(1, 1, 2));
+    CHECK(r.t().active_workspace == 1);
+    r.start();
+    CHECK(std::any_of(r.seen.begin(), r.seen.end(), [](const auto& p) { return std::abs(p[0] - 8) < 0.05 && std::abs(p[1] - 6) < 0.05; }));
+    CHECK(r.isAt(1, 1, 2));
+}
+
+// Feed Hold and Stop slow down along the path. They kept to the deceleration only: pressed in a rapid, the tool went round
+// the next corner and into the cut at the speed of the rapid (70 mm/s in an arc with F1017). An A axis alone stopped dead,
+// and so did all axes of a machine with a low deceleration, at the end of the motion that was queued
+void testHoldKeepsToThePlannedSpeed() {
+    std::cout << "[Stop] A feed hold is nowhere faster than the program\n";
+    using rnr::planner::TrajectoryPlanner;
+    rnr::core::MachineConfig cfg;
+    cfg.is_mill = true;
+    constexpr double dt = 0.025;
+    const char* programs[] = {
+        "G21 G90\nG0 X9.63 Y11.01 Z4.26\nG2 X10.5967 Y13.0209 Z4.53 I0.1441 J1.1686 F1017\nG0 X20\nM30\n",
+        "G21 G90\nG0 X30\nG1 X31 F300\nG1 Y1 F3000\nG0 X0 Y0\nM30\n",
+        "G21 G90\nG1 X10 F6000\nX10 Y10\nX0\nY0\nG0 A90\nG1 X20 A180 F2000\nM30\n",
+        "G21 G90\nG0 A360\nM30\n"};
+    for (const char* text : programs) {
+        for (const double decel : {600.0, 150.0}) {
+            for (auto& ax : cfg.axes) { ax.deceleration_mm_s2 = decel; ax.acceleration_mm_s2 = decel; }
+            const auto plan = TrajectoryPlanner::sliceProgram(rnr::gcode::GCodeParser::parse(text).segments, cfg);
+            double too_fast = 0.0, too_hard = 0.0, last_speed = 0.0;
+            for (size_t at = 1; at < plan.size(); ++at) {
+                const auto before = at > 1 ? plan[at - 2].target_pos_mm : std::array<double, 4>{};
+                const auto from = plan[at - 1].target_pos_mm;
+                const double v0 = TrajectoryPlanner::pathLength(before, from) / dt;
+                std::deque<rnr::planner::PlannedSlice> q(plan.begin() + static_cast<std::ptrdiff_t>(at), plan.end());
+                TrajectoryPlanner::planFeedHoldDeceleration(q, from, v0, cfg, dt);
+                auto p = from;
+                double v = v0;
+                size_t i = at; // The planned slice the tool is in
+                for (const auto& s : q) {
+                    const double now = TrajectoryPlanner::pathLength(p, s.target_pos_mm) / dt;
+                    // Never past the place the plan has reached after as many slices, and never more than one step of the
+                    // deceleration (twice at the end of an acceleration) slower than before
+                    double planned = 0.0;
+                    auto pp = p;
+                    for (size_t k = i; k < plan.size() && k <= i + 1; ++k) {
+                        planned = std::max(planned, TrajectoryPlanner::pathLength(k > 0 ? plan[k - 1].target_pos_mm : pp, plan[k].target_pos_mm) / dt);
+                    }
+                    too_fast = std::max(too_fast, now - planned);
+                    too_hard = std::max(too_hard, v - now);
+                    while (i + 1 < plan.size() && plan[i].segment_index < s.segment_index) ++i;
+                    while (i + 1 < plan.size() && plan[i].segment_index == s.segment_index && plan[i].segment_progress < s.segment_progress) ++i;
+                    p = s.target_pos_mm;
+                    v = now;
+                }
+                last_speed = std::max(last_speed, v);
+            }
+            const double step = decel * dt;
+            const bool ok = too_fast < 0.1 && too_hard < 2.2 * step && last_speed <= 1.1 * step;
+            if (!ok) std::printf("  %.40s decel %.0f: %.1f mm/s faster than planned, slows down by %.1f in a slice, ends at %.1f (one step %.1f)\n",
+                                 text + 8, decel, too_fast, too_hard, last_speed, step);
+            CHECK(ok);
+        }
+    }
+    {   // On the board: 100 mm/s with 100 mm/s2 needs 50 mm, more than is queued
+        ProbeRig r([](rnr::core::MachineConfig& c, RnrLikeBoard&) {
+            c.start_lift_to_safe_z = false;
+            for (auto& ax : c.axes) { ax.deceleration_mm_s2 = 100.0; ax.acceleration_mm_s2 = 1000.0; }
+        });
+        std::string many = "G21 G90\n";
+        for (int i = 1; i <= 400; ++i) many += "G0 X" + std::to_string(i * 0.5) + "\n";
+        CHECK(r.c->loadGCodeString(many + "M30\n"));
+        r.c->startJob();
+        CHECK(waitUntil([&] { return r.at(0) > 25.0; }, 5000));
+        r.c->stopJob();
+        CHECK(r.idle(8000));
+        CHECK(r.at(0) > 60.0 && r.at(0) < 140.0);
+        CHECK(r.readoutIsTrue());
+        r.c->jogStep(rnr::core::Axis::Z, 0.1, 300.0);
+        CHECK(r.idle(8000));
+        CHECK(r.board->hard_stop_steps < 30);
+    }
+}
+
+// Stopping a move made during a tool change (STOP JOG, a cancelled height map, ABORT SCRIPT) stops that move only. The
+// tool change went with it: the job stood at Idle, and Cycle Start asked for the same tool again
+void testStopDuringToolChange() {
+    std::cout << "[M6] Stopping a move during a tool change keeps the tool change\n";
+    const auto run = [](rnr::core::MachineController& c, const char* name) {
+        auto cfg = c.getConfig();
+        cfg.is_mill = true;
+        cfg.require_homing = false;
+        cfg.scripting.m6_script_enabled = false;
+        cfg.tool_change.move_to_park_xy = false;
+        cfg.tool_change.safe_z_mm = 5.0;
+        c.applyConfig(cfg);
+        const auto in = [&](ControllerState s, int ms) { return waitUntil([&] { return c.getTelemetry().state == s; }, ms); };
+        const auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+        int bad = 0;
+        for (int kind = 0; kind < 5; ++kind) {
+            bool ok = c.loadGCodeString("G21 G90\nG0 X2\nT2 M6\nG0 X4\nM30\n");
+            c.startJob();
+            ok = ok && in(ControllerState::ToolChangeHold, 15000);
+            wait(200);
+            if (kind == 0 || kind == 4) {
+                c.jogStep(rnr::core::Axis::X, 40.0, 600.0);
+                ok = ok && in(ControllerState::Jogging, 1000);
+                wait(200);
+                c.jogStop();
+                if (kind == 4) c.stopJob(); // Stop ends the job all the same
+            } else if (kind == 1) {
+                c.startSurfaceProbing(0.0, 10.0, 0.0, 10.0, 2, 2);
+                ok = ok && waitUntil([&] { return c.getTelemetry().surface_probing_active; }, 2000);
+                wait(300);
+                c.cancelSurfaceProbing();
+                ok = ok && waitUntil([&] { return !c.getTelemetry().surface_probing_active; }, 8000);
+            } else if (kind == 2) {
+                c.runScriptString("cnc.gcode('G1 X40 F600') cnc.wait_idle() cnc.gcode('G1 X60 F600')", true);
+                ok = ok && in(ControllerState::Jogging, 3000);
+                wait(200);
+                c.cancelScript();
+                ok = ok && waitUntil([&] { return !c.isScriptRunning(); }, 5000);
+            } else {
+                ok = ok && c.executeMdiCommand("G1 X40 F600");
+                wait(200);
+                c.jogStop();
+            }
+            const auto rest = kind == 4 ? ControllerState::Idle : ControllerState::ToolChangeHold;
+            ok = ok && in(rest, 5000);
+            wait(200);
+            auto t = c.getTelemetry();
+            ok = ok && t.state == rest && t.pending_tool_number == (kind == 4 ? 0 : 2) && t.work_pos_mm[0] < 20.0;
+            if (kind != 4) {
+                c.startJob(); // The tool is in: the program goes on after the M6
+                ok = ok && waitUntil([&] { t = c.getTelemetry(); return t.state == ControllerState::Idle && std::abs(t.work_pos_mm[0] - 4.0) < 0.01; }, 15000);
+                ok = ok && t.current_tool_number == 2;
+            }
+            if (!ok) {
+                ++bad;
+                t = c.getTelemetry();
+                std::printf("  %s, case %d: state %d, tool %d, waiting for %d, X %.2f, \"%s\"\n", name, kind, int(t.state),
+                            int(t.current_tool_number), int(t.pending_tool_number), t.work_pos_mm[0], t.active_fault_message.c_str());
+                c.stopJob();
+                in(ControllerState::Idle, 5000);
+            }
+        }
+        return bad;
+    };
+    int bad_sim = 0, bad_board = 0;
+    std::thread sim([&] {
+        rnr::core::RnRController c;
+        if (!c.resetFromEStop()) ++bad_sim;
+        bad_sim += run(c, "simulator");
+    });
+    std::thread board([&] { ProbeRig r; bad_board = run(*r.c, "RNR board"); });
+    sim.join();
+    board.join();
+    CHECK(bad_sim == 0);
+    CHECK(bad_board == 0);
+}
+
+// The board acknowledges the last move before an M6 a little later. With the spindle already off nothing waited for that: the
+// late answer set the program back to that move, and after the change it was made again and the same tool asked for again
+void testToolChangeWaitsForTheBoard() {
+    std::cout << "[M6] A board that answers late does not set the program back at a tool change\n";
+    StartRig r;
+    auto cfg = r.c->getConfig();
+    cfg.tool_change.mode = rnr::core::ToolChangeMode::ManualPrompt;
+    cfg.tool_change.move_to_park_xy = false;
+    r.c->applyConfig(cfg);
+    r.board->late_ack_ms = 60;
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nG1 X4 F1200\nT2 M6\nG0 X6\nT3 M6\nG0 X8\nM30\n"));
+    r.c->startJob();
+    for (int tool = 2; tool <= 3; ++tool) {
+        CHECK(waitUntil([&] { return r.t().state == ControllerState::ToolChangeHold; }, 20000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(r.t().pending_tool_number == tool);
+        CHECK(std::abs(r.at(0) - 2.0 * tool) < 0.02);
+        r.forget();
+        r.c->startJob();
+        r.watch([&] { const auto t = r.t(); return t.state == ControllerState::Idle || t.state == ControllerState::ToolChangeHold; });
+        CHECK(r.t().current_tool_number == tool);
+        CHECK(std::all_of(r.seen.begin(), r.seen.end(), [&](const auto& p) { return p[0] > 2.0 * tool - 0.02; })); // Not back
+    }
+    CHECK(r.t().state == ControllerState::Idle && r.isAt(8, 0, r.at(2)));
+    CHECK(r.readoutIsTrue());
+}
+
+// Stop at any moment: the axes come to rest without a jolt and the readout is still true. The board holds up to 75 ms of
+// motion: Stop at the end of a cut (the last slice sent was at rest), a second Stop, Stop right after a hold, in a held jog
+// or in a probe move cancelled it at once. The axes stopped dead and the readout was off by up to 1 mm from then on
+void testStopKeepsThePosition() {
+    std::cout << "[Stop] The position after Stop in programs, jogs and probe moves\n";
+    using rnr::core::Axis;
+    auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    auto rested = [&](ProbeRig& r, const char* what, int ms) {
+        const bool idle = r.idle(8000);
+        wait(120);
+        const bool ok = idle && r.readoutIsTrue() && r.board->hard_stop_steps < 110; // The last slice of a slow-down: 75 per axis
+        if (!ok) std::printf("  %s after %d ms: state %d, stopped dead at %d steps\n", what, ms, int(r.t().state), r.board->hard_stop_steps.load());
+        r.board->hard_stop_steps = 0;
+        return ok;
+    };
+    std::atomic<int> bad{0}, done{0};
+    auto need = [&](bool ok, const char* what) {
+        if (!ok) { ++bad; std::printf("  not so: %s\n", what); }
+    };
+    std::vector<std::thread> rigs;
+    auto rig = [&](auto body) { rigs.emplace_back([&, body] { body(); }); };
+    for (int kind = 0; kind < 3; ++kind) {
+        rig([&, kind] { // 0: Stop, 1: Stop twice, 2: Feed Hold, then Stop
+            ProbeRig r;
+            for (int i = 0; i < 16; ++i) {
+                need(r.c->loadGCodeString("G21 G90\nG1 X8 F3000\nG4 P0.03\nG1 Y6\nM3 S5000\nG0 X0\nM5\nG1 Y0\nG4 P0.05\nM30\n"), "program loaded");
+                r.c->startJob();
+                const int ms = 60 + i * 83;
+                wait(ms);
+                if (kind == 2) { r.c->pauseJob(); wait(i * 7 % 90); }
+                r.c->stopJob();
+                if (kind == 1) { wait(i * 11 % 100); r.c->stopJob(); }
+                bad += !rested(r, kind == 0 ? "Stop" : kind == 1 ? "Stop twice" : "hold and Stop", ms);
+                ++done;
+            }
+        });
+    }
+    rig([&] {
+        ProbeRig r;
+        for (int i = 0; i < 12; ++i) {
+            r.c->jogStartContinuous(Axis(i % 3), i % 2 == 0, 1.0);
+            wait(120 + i * 23);
+            r.c->stopJob();
+            bad += !rested(r, "Stop in a held jog", 120 + i * 23);
+            need(r.c->executeMdiCommand(i % 2 ? "G91 G0 X6" : "G91 G0 X-6"), "typed move accepted");
+            wait(40 + i * 19);
+            if (i % 3) r.c->stopJob(); else r.c->jogStop();
+            bad += !rested(r, "Stop in a typed move", 40 + i * 19);
+            ++done;
+        }
+    });
+    rig([&] {
+        ProbeRig r;
+        for (int i = 0; i < 12; ++i) {
+            const auto offset = r.t().work_offset_mm;
+            if (i % 3 == 2) r.c->runScriptString("cnc.probe('Z', -5, 600)", true);
+            else r.c->probeAxis(Axis::Z, i % 2 ? 5.0 : -5.0, 600.0);
+            wait(150 + i * 21);
+            if (i % 3 == 2) r.c->cancelScript(); else r.c->stopJob();
+            bad += !rested(r, "Stop in a probe move", 150 + i * 21);
+            need(r.t().work_offset_mm == offset, "no new work zero");
+            ++done;
+        }
+    });
+    rig([&] {
+        ProbeRig r([](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
+            b.hole = std::array<int32_t, 3>{0, 0, static_cast<int32_t>(std::lround(6.0 * cfg.axes[0].steps_per_mm))};
+        });
+        for (int i = 0; i < 12; ++i) { // On the way to a wall, at the wall, and on the way back
+            r.c->probeHoleCenterXY(14.0);
+            wait(250 + i * 131);
+            r.c->stopJob();
+            bad += !rested(r, "Stop in hole probing", 250 + i * 131);
+            r.c->executeMdiCommand("G53 G0 X0 Y0");
+            bad += !rested(r, "back to the middle", 0);
+            ++done;
+        }
+        CHECK(r.board->crashes == 0);
+    });
+    rig([&] {
+        ProbeRig r([](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
+            b.probe_trip_z_steps = static_cast<int32_t>(std::lround(-2.0 * cfg.axes[2].steps_per_mm));
+        });
+        for (int i = 0; i < 8; ++i) {
+            r.c->startSurfaceProbing(0.0, 6.0, 0.0, 6.0, 2, 2);
+            wait(300 + i * 171);
+            if (i % 2) r.c->cancelSurfaceProbing(); else r.c->stopJob();
+            need(waitUntil([&] { return !r.t().surface_probing_active; }, 5000), "height map ended");
+            bad += !rested(r, "cancelled height map", 300 + i * 171);
+            ++done;
+        }
+    });
+    rig([&] {
+        ProbeRig r([](rnr::core::MachineConfig& cfg, RnrLikeBoard&) {
+            cfg.axes[2].home_pin = 4; // Its end stop check is done
+            cfg.axes[2].home_checked = rnr::core::AxisConfig::switchCode(4, cfg.axes[2].home_invert);
+        });
+        r.c->homeAxisBuiltIn(Axis::Z);
+        wait(300);
+        need(r.board->homing_setup, r.t().active_fault_message.c_str());
+        r.c->stopJob();
+        need(r.idle(3000), "idle after homing");
+        need(!r.board->homing_setup, "set up for normal work"); // Limit switches count again
+        ++done;
+    });
+    for (auto& t : rigs) t.join();
+    CHECK(done == 3 * 16 + 3 * 12 + 8 + 1);
+    CHECK(bad == 0);
+}
+
+// M0 as the last thing in a program: Cycle Start stopped at the same M0 again, for ever (on a GRBL-family board it started
+// the whole program again). And a feed override changed during an M0 had the program stop there a second time
+void testProgramStopAtTheEnd() {
+    std::cout << "[Program] Cycle Start after an M0 at the end, and after a feed change during an M0\n";
+    StartRig r;
+    auto atStop = [&] { return waitUntil([&] { return r.t().state == ControllerState::PausedHold; }, 20000); };
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nG1 X3 F1200\nM8\nM0\nM5\nM30\n"));
+    r.c->startJob();
+    CHECK(atStop());
+    r.forget();
+    r.c->startJob();
+    r.watch([&] { return r.t().state == ControllerState::Idle; });
+    CHECK(r.isAt(3, 0, 0));
+    CHECK(r.t().active_segment_index == r.t().total_segments);
+    CHECK(r.t().active_fault_message.empty());
+    CHECK((r.t().outputs_bitmask & rnr::core::OutputBit::OUT3_FloodCoolant) == 0); // M30
+    CHECK(std::all_of(r.seen.begin(), r.seen.end(), [](const auto& p) { return std::abs(p[0] - 3) < 0.02; })); // Not run again
+
+    // The same with a tool change as the last thing
+    auto cfg = r.c->getConfig();
+    cfg.tool_change.mode = rnr::core::ToolChangeMode::ManualPrompt;
+    r.c->applyConfig(cfg);
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nG1 X4 F1200\nM8\nT5 M6\nM30\n"));
+    r.c->startJob();
+    CHECK(waitUntil([&] { return r.t().state == ControllerState::ToolChangeHold; }, 20000));
+    r.c->startJob();
+    r.forget();
+    r.watch([&] { return r.t().state == ControllerState::Idle; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(r.t().state == ControllerState::Idle && r.t().current_tool_number == 5 && r.t().pending_tool_number == 0);
+    CHECK(r.t().active_segment_index == r.t().total_segments);
+    CHECK((r.t().outputs_bitmask & rnr::core::OutputBit::OUT3_FloodCoolant) == 0);
+    CHECK(std::all_of(r.seen.begin(), r.seen.end(), [](const auto& p) { return std::abs(p[0] - 4) < 0.02; }) && std::abs(r.at(0) - 4) < 0.02);
+
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X2\nM0\nG1 X5 F1200\nM30\n"));
+    r.c->startJob();
+    CHECK(atStop());
+    r.c->setFeedOverride(60.0f);
+    r.c->startJob();
+    CHECK(r.idle(20000));
+    CHECK(std::abs(r.at(0) - 5) < 0.02 && std::abs(r.at(1)) < 0.02);
+}
+
+// A hold that ends just before a corner: the program went on with the line after the corner. The corner was left out and that
+// whole line ran at a slant, up to 0.5 mm off
+void testHoldNearACorner() {
+    std::cout << "[Stop] Feed holds near corners keep to the path\n";
+    std::string text = "G21 G90\n";
+    std::vector<std::array<double, 3>> path{{0, 0, 0}};
+    auto to = [&](double x, double y) {
+        path.push_back({x, y, 0});
+        text += "G1 X" + std::to_string(x) + " Y" + std::to_string(y) + " F5400\n";
+    };
+    for (int i = 0; i < 6; ++i) { // Corners of 90 and 30 degrees, and short moves
+        to(4.0, i * 1.3 + 0.0); to(4.0, i * 1.3 + 0.65); to(2.0, i * 1.3 + 0.65); to(1.0, i * 1.3 + 1.1); to(0.0, i * 1.3 + 1.1); to(0.0, i * 1.3 + 1.3);
+    }
+    auto offPath = [&](const std::array<double, 3>& p) {
+        double best = 1e9;
+        for (size_t k = 1; k < path.size(); ++k) {
+            const double dx = path[k][0] - path[k - 1][0], dy = path[k][1] - path[k - 1][1], len2 = dx * dx + dy * dy;
+            const double t = len2 > 1e-12 ? std::clamp(((p[0] - path[k - 1][0]) * dx + (p[1] - path[k - 1][1]) * dy) / len2, 0.0, 1.0) : 0.0;
+            best = std::min(best, std::hypot(path[k - 1][0] + t * dx - p[0], path[k - 1][1] + t * dy - p[1]));
+        }
+        return best;
+    };
+    std::vector<std::thread> rigs;
+    std::array<double, 4> worst{}, missed{};
+    for (int n = 0; n < 4; ++n) {
+        rigs.emplace_back([&, n] {
+            StartRig r;
+            for (int run = 0; run < 3; ++run) {
+                CHECK(r.c->loadGCodeString(text + "G0 X0 Y0\nM30\n"));
+                r.forget();
+                r.c->startJob();
+                auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(60 + 23 * n + 11 * run);
+                r.watch([&] {
+                    const auto s = r.t().state;
+                    if (std::chrono::steady_clock::now() > next && s == ControllerState::RunningGCode) {
+                        r.c->pauseJob();
+                        next = std::chrono::steady_clock::now() + std::chrono::milliseconds(90 + 7 * n + 13 * run);
+                        if ((n + run) % 2) r.c->startJob(); // At once: it goes on when it has stopped
+                    } else if (s == ControllerState::PausedHold && std::chrono::steady_clock::now() > next) {
+                        r.c->startJob();
+                        next = std::chrono::steady_clock::now() + std::chrono::milliseconds(70 + 17 * n + 5 * run);
+                    }
+                    return s == ControllerState::Idle;
+                });
+                for (const auto& p : r.seen) if (p[0] > 0.01 || p[1] > 0.01) worst[size_t(n)] = std::max(worst[size_t(n)], std::min(offPath(p), std::abs(p[0])));
+                for (const auto& c : path) {
+                    double best = 1e9;
+                    for (size_t k = 1; k < r.seen.size(); ++k) {
+                        const auto &a = r.seen[k - 1], &b = r.seen[k];
+                        const double dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
+                        const double t = len2 > 1e-12 ? std::clamp(((c[0] - a[0]) * dx + (c[1] - a[1]) * dy) / len2, 0.0, 1.0) : 0.0;
+                        best = std::min(best, std::hypot(a[0] + t * dx - c[0], a[1] + t * dy - c[1]));
+                    }
+                    missed[size_t(n)] = std::max(missed[size_t(n)], best);
+                }
+            }
+        });
+    }
+    for (auto& t : rigs) t.join();
+    const double off = *std::max_element(worst.begin(), worst.end()), miss = *std::max_element(missed.begin(), missed.end());
+    std::printf("  at most %.3f mm off the path, corners missed by %.3f mm\n", off, miss);
+    CHECK(off < 0.07 && miss < 0.12); // Corners: between the ends of two slices
+}
+
+// Feed Hold again while the spindle spins up after the first one: the tool still stands in the cut. It went up, back to the
+// start of the line and cut it a second time
+void testHoldWhileTheSpindleSpinsUp() {
+    std::cout << "[Stop] A second feed hold while the spindle spins up in the cut\n";
+    ProbeRig r([](rnr::core::MachineConfig& c, RnrLikeBoard&) { c.spindle_ramp_up_s = 0.5; c.spindle_ramp_down_s = 0.0; });
+    CHECK(r.c->loadGCodeString("G21 G90\nM3 S8000\nG1 Z-1 F600\nG1 X20 F1200\nM5\nM30\n"));
+    r.c->startJob();
+    CHECK(waitUntil([&] { return r.at(0) > 5.0; }, 8000));
+    r.c->pauseJob();
+    CHECK(waitUntil([&] { return r.t().state == ControllerState::PausedHold && !r.t().torch_or_spindle_on; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const double x = r.at(0);
+    for (int i = 0; i < 2; ++i) {
+        r.c->startJob();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // Spinning up
+        r.c->pauseJob();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(std::abs(r.at(0) - x) < 0.01);
+    }
+    r.c->startJob();
+    double low_x = 1e9, high_z = -1e9;
+    CHECK(waitUntil([&] {
+        low_x = std::min(low_x, r.at(0));
+        if (r.at(0) < 19.9) high_z = std::max(high_z, r.at(2));
+        return r.t().state == ControllerState::Idle;
+    }, 8000));
+    CHECK(low_x > x - 0.01 && high_z < -0.99);
+    CHECK(std::abs(r.at(0) - 20.0) < 0.01 && r.readoutIsTrue());
+}
+
+// Run From Line with "Ignore M6": the spindle ran before the ignored tool change, so it must run after it
+void testStartAfterIgnoredToolChange() {
+    std::cout << "[Program] Started in the middle, after a tool change that is ignored: the spindle runs\n";
+    StartRig r;
+    CHECK(r.c->loadGCodeString("G21 G90\nG0 X0 Y0 Z5\nM3 S9000\nG1 X2 F1200\nT2 M6\nG1 X4\nG1 X12\nM5\nM30\n"));
+    r.c->setNextGCodeLine(6);
+    r.c->startJob();
+    bool ran = false;
+    CHECK(waitUntil([&] {
+        const double x = r.at(0);
+        if (x > 5 && x < 11) ran = ran || r.board->torchOn();
+        return r.t().state == ControllerState::Idle;
+    }, 20000));
+    CHECK(ran);
+    CHECK(!r.board->torchOn());
+}
+
 int32_t zSteps(const rnr::core::MachineConfig& cfg, double mm) {
     return static_cast<int32_t>(std::lround(mm * cfg.axes[2].steps_per_mm));
 }
@@ -1344,6 +2339,63 @@ void testOutsideCorners() {
         CHECK(r.text().find("on the way in X") != std::string::npos);
         CHECK(r.readoutIsTrue());
     }
+}
+
+// All probing scripts on a virtual workpiece. The zero was off by the way the axis runs on after the contact; in a slot or a
+// hole not much wider than the tip the probe went into the other wall at rapid speed; probe_z.lua took every plate for 15 mm
+void testProbingScripts() {
+    std::cout << "[Probe] All probing scripts: the zero is where the workpiece is, and nothing is hit on the way\n";
+    std::mutex print;
+    std::vector<std::thread> threads;
+    auto with = [&](int routine, bool narrow, uint32_t seed) {
+        threads.emplace_back([&print, routine, narrow, seed] {
+            rnr::test::ProbingCase pc;
+            ProbeRig r([&](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
+                rnr::test::makeProbingCase(pc, routine, narrow, seed, cfg);
+                const double xs = cfg.axes[0].steps_per_mm, ys = cfg.axes[1].steps_per_mm, zs = cfg.axes[2].steps_per_mm;
+                b.solid = [&pc, xs, ys, zs](const std::array<int32_t, 4>& s) { return pc.part.touches(s[0] / xs, s[1] / ys, s[2] / zs); };
+            });
+            const std::string why = rnr::test::runProbingCase(pc, {*r.c, [&](size_t a) { return r.at(a); },
+                                                                   [&] { return r.board->crashes.load(); }, [&](int ms) { return r.idle(ms); }});
+            CHECK(why.empty());
+            if (why.empty()) return;
+            std::lock_guard<std::mutex> lock(print);
+            std::cout << why << r.text();
+        });
+    };
+    for (int i = 0; i < rnr::test::kProbingRoutines; ++i) with(i, false, 1);
+    for (int i : {16, 20, 21}) for (uint32_t seed : {1u, 2u}) with(i, true, seed);
+    threads.emplace_back([&print] { // Height map of an uneven surface, then a program that follows it
+        rnr::test::UnevenSurface s;
+        ProbeRig r([&](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
+            rnr::test::surfaceSettings(cfg);
+            const double xs = cfg.axes[0].steps_per_mm, ys = cfg.axes[1].steps_per_mm, zs = cfg.axes[2].steps_per_mm;
+            b.solid = [&s, xs, ys, zs](const std::array<int32_t, 4>& p) { return s.touches(p[0] / xs, p[1] / ys, p[2] / zs); };
+        });
+        const std::string why = rnr::test::runHeightMapCase(s, {*r.c, [&](size_t a) { return r.at(a); },
+                                                                [&] { return r.board->crashes.load(); }, [&](int ms) { return r.idle(ms); }});
+        CHECK(why.empty());
+        std::lock_guard<std::mutex> lock(print);
+        std::cout << (why.empty() ? "" : "  height map:\n") << why;
+    });
+    threads.emplace_back([] { // The part is much wider than the size in the settings: the probe comes down on it
+        ProbeRig r([&](rnr::core::MachineConfig& cfg, RnrLikeBoard& b) {
+            cfg.probe.tool_diameter_mm = 4.0;
+            cfg.probe.approx_size_x_mm = 20.0;
+            cfg.probe.probe_depth_mm = 5.0;
+            cfg.probe.fast_feed_mm_min = 300.0;
+            const double xs = cfg.axes[0].steps_per_mm, zs = cfg.axes[2].steps_per_mm;
+            b.solid = [xs, zs](const std::array<int32_t, 4>& s) { return std::abs(s[0] / xs) < 42.0 && s[2] / zs < -1.0; };
+        });
+        r.c->runScriptFile("scripts/mill/probing/center_web_x.lua", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(r.idle());
+        CHECK(r.board->crashes == 0);
+        CHECK(std::abs(r.at(2)) < 0.02 && !r.t().probe_contact_active); // Up again
+        CHECK(std::abs(r.t().work_offset_mm[0]) < 1e-9);
+        CHECK(r.text().find("wider than") != std::string::npos);
+    });
+    for (auto& t : threads) t.join();
 }
 
 // Bar and round part: out, down, touch, up, over to the other side. The probe starts above the part
@@ -2792,11 +3844,46 @@ int main(int argc, char** argv) {
         if (part.empty() || part == "miss") testProbeWithoutAContact();
         if (part.empty() || part == "corner") testOutsideCorners();
         if (part.empty() || part == "center") testCentersFromOutside();
+        if (part.empty() || part == "scripts") testProbingScripts();
         if (part.empty() || part == "laser") { testRedDotZero(); keepingUp(testLaserAirPreflow); }
         if (part.empty() || part == "air") testLaserAirPostflowRnr();
         if (part.empty() || part == "airstop") testLaserAirPostflowStops();
         if (part.empty() || part == "beam") testLaserStartsWithoutABurn();
         std::cout << (g_checks - g_failures) << " of " << g_checks << " probe and laser checks passed\n";
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "script") { // Only these, while working on them
+        testScriptsUseOnlyTheApi();
+        testA4Axis();
+        testScriptArguments();
+        testFloatingHeadTouchOff();
+        std::cout << (g_checks - g_failures) << " of " << g_checks << " script checks passed\n";
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "tool") { // Only these, while working on them
+        testTypedToolChange();
+        testStopDuringToolChange();
+        testToolChangeWaitsForTheBoard();
+        testToolChangeModes();
+        std::cout << (g_checks - g_failures) << " of " << g_checks << " tool change checks passed\n";
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "start") { // Only these, while working on them
+        testAxesNotNamed();
+        testDrillReturnHeight();
+        testProgramsReadTwice();
+        testProgramInTheActiveOffset();
+        testStartAfterIgnoredToolChange();
+        testProgramStopAtTheEnd();
+        std::cout << (g_checks - g_failures) << " of " << g_checks << " program start checks passed\n";
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "stop") { // Only these, while working on them
+        testHoldKeepsToThePlannedSpeed();
+        testHoldWhileTheSpindleSpinsUp();
+        testHoldNearACorner();
+        keepingUp(testStopKeepsThePosition);
+        std::cout << (g_checks - g_failures) << " of " << g_checks << " stop checks passed\n";
         return g_failures ? 1 : 0;
     }
     if (argc > 1 && std::string(argv[1]) == "manual") { // Only the user manual, after a change to its files
@@ -2808,7 +3895,7 @@ int main(int argc, char** argv) {
     size_t part = 1, parts = 1; // --part N/M: every M-th test, to run the suite in several processes at once
     if (argc > 2 && std::string(argv[1]) == "--part") {
         if (std::sscanf(argv[2], "%zu/%zu", &part, &parts) != 2 || part < 1 || part > parts) {
-            std::cout << "Usage: regression_tests [--part N/M | plasma | probe [contact|miss|corner|center|laser|air|airstop|beam] | manual]\n";
+            std::cout << "Usage: regression_tests [--part N/M | plasma | probe [contact|miss|corner|center|scripts|laser|air|airstop|beam] | script | tool | start | stop | manual]\n";
             return 2;
         }
     }
@@ -2817,10 +3904,23 @@ int main(int argc, char** argv) {
         testA3HomeScript,
         testScriptsUseOnlyTheApi,
         testA4Axis,
+        testScriptArguments,
         testA12A13Sandbox,
         testA6FeedOverrideSteps,
         testA9RestState,
         testA10MdiRollback,
+        testTypedToolChange,
+        testToolChangeModes,
+        testAxesNotNamed,
+        testDrillReturnHeight,
+        testProgramsReadTwice,
+        testProgramInTheActiveOffset,
+        testStartAfterIgnoredToolChange,
+        testProgramStopAtTheEnd,
+        testHoldKeepsToThePlannedSpeed,
+        testHoldWhileTheSpindleSpinsUp,
+        testHoldNearACorner,
+        [] { keepingUp(testStopKeepsThePosition); },
         testA15AsyncConnect,
         testA17EmptyProgram,
         testA5Utf8Paths,
@@ -2836,6 +3936,7 @@ int main(int argc, char** argv) {
         testProbeWithoutAContact,
         testOutsideCorners,
         testCentersFromOutside,
+        testProbingScripts,
         testRedDotZero,
         [] { keepingUp(testLaserAirPreflow); },
         testLaserAirPostflowRnr,
@@ -2851,6 +3952,9 @@ int main(int argc, char** argv) {
         testEndStopCheck,
         testStepsCalibration,
         testUserManual,
+        testStopDuringToolChange,
+        testDamagedNumbers,
+        testToolChangeWaitsForTheBoard,
     };
     for (size_t i = part - 1; i < std::size(tests); i += parts) tests[i]();
 

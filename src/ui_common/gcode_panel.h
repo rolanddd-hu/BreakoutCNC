@@ -169,6 +169,8 @@ private:
     std::pair<size_t, size_t> issuesOnLine(size_t line) const;
     float diag_list_content_h_ = 0.0f; // Height of the message list last frame (it scrolls above a maximum)
     float diag_card_h_ = 0.0f;         // Height of the whole program check card last frame (0 = not shown)
+    float top_rows_h_ = 34.0f;         // Height of the button rows last frame (two rows in a narrow panel)
+    float tool_banner_h_ = 50.0f;      // Height of the tool change banner last frame (its text wraps)
     // "Clear warnings": the program whose warnings were cleared (they show again for a new or re-loaded program)
     std::weak_ptr<const gcode::ParseResult> cleared_warnings_program_;
     bool warnings_cleared_ = false; // This frame: the card is hidden and warning markers are not drawn

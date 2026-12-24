@@ -82,6 +82,12 @@ double MachineController::wcsOffsetForLocked(size_t axis, double work_value) con
     return telemetry_.machine_pos_mm[axis] - work_value - (axis == 2 ? activeTloLocked() : 0.0);
 }
 
+bool MachineController::workOffsetAllowedLocked(double offset) {
+    if (std::abs(offset) <= kMaxWorkOffset) return true;
+    telemetry_.active_fault_message = "Work offset refused: the number is too large";
+    return false;
+}
+
 void MachineController::setActiveWcsAxisLocked(size_t axis, double wcs_offset) {
     telemetry_.workspace_offsets_mm[telemetry_.active_workspace][axis] = wcs_offset;
     config_.workspace_offsets_mm = telemetry_.workspace_offsets_mm;
@@ -185,12 +191,13 @@ void MachineController::selectWorkspace(uint8_t index) {
 }
 
 void MachineController::setWorkspaceOffset(uint8_t index, const std::array<double, 4>& offset_mm) {
-    if (index >= 6) return;
+    if (index >= 6 || !std::all_of(offset_mm.begin(), offset_mm.end(), [](double v) { return std::isfinite(v); })) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (jobActiveLocked(false)) {
         telemetry_.active_fault_message = "Cannot change work offsets while a job is active";
         return;
     }
+    if (!std::all_of(offset_mm.begin(), offset_mm.end(), [this](double v) { return workOffsetAllowedLocked(v); })) return;
     telemetry_.workspace_offsets_mm[index] = offset_mm;
     config_.workspace_offsets_mm           = telemetry_.workspace_offsets_mm;
     bumpWorkspaceRevisionLocked();
@@ -200,12 +207,13 @@ void MachineController::setWorkspaceOffset(uint8_t index, const std::array<doubl
 void MachineController::setWorkspaceOffsetAxis(uint8_t index, core::Axis axis, double offset_mm) {
     if (index >= 6) return;
     const size_t a = static_cast<size_t>(axis);
-    if (a >= 4) return;
+    if (a >= 4 || !std::isfinite(offset_mm)) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (jobActiveLocked(false)) {
         telemetry_.active_fault_message = "Cannot change work offsets while a job is active";
         return;
     }
+    if (!workOffsetAllowedLocked(offset_mm)) return;
     telemetry_.workspace_offsets_mm[index][a] = offset_mm;
     config_.workspace_offsets_mm              = telemetry_.workspace_offsets_mm;
     bumpWorkspaceRevisionLocked();
@@ -225,7 +233,7 @@ std::array<std::array<double, 4>, 6> MachineController::getWorkspaceOffsets() co
 void MachineController::setWorkPosition(core::Axis axis, double value_mm) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t idx = static_cast<size_t>(axis);
-    if (idx >= 4) return;
+    if (idx >= 4 || !std::isfinite(value_mm)) return;
     if (jobActiveLocked(false)) {
         telemetry_.active_fault_message = "Cannot set work position while a job is active";
         return;
@@ -234,7 +242,9 @@ void MachineController::setWorkPosition(core::Axis axis, double value_mm) {
         if (std::abs(telemetry_.work_pos_mm[3] - value_mm) > 1e-6) refuseSlavedAxisLocked(idx, "Cannot set the A position");
         return;
     }
-    setActiveWcsAxisLocked(idx, wcsOffsetForLocked(idx, value_mm));
+    const double offset = wcsOffsetForLocked(idx, value_mm);
+    if (!workOffsetAllowedLocked(offset)) return;
+    setActiveWcsAxisLocked(idx, offset);
     if (idx == 2) telemetry_.thc_z_offset_mm = 0.0;
 }
 

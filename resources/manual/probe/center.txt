@@ -26,7 +26,7 @@ Under *Probe Settings*:
 
 The size does not have to be exact, but it must be right within a few millimetres.
 
-warning: With a size that is too small the probe goes down **on** the part instead of beside it. Measure with a ruler before you start.
+warning: With a size that is too small the probe comes down **on** the part instead of beside it. It stops at the first contact, goes up again and says that the part is wider. Still, measure with a ruler before you start.
 
 tip: The log in *Scripts & Macros* shows the measured diameter or width.
 

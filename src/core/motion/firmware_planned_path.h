@@ -27,6 +27,10 @@
 // Threading: every method runs on the core thread with the core lock held, except emergencyStop() (any thread).
 namespace rnr::core::motion {
 
+// What M6 does in a program: end the job and wait for the operator or the M6 script, wait a fixed time (auto toolchanger
+// without a script), or nothing
+enum class ToolChangeAction : uint8_t { Stop, Dwell, Ignore };
+
 struct JobRequest {
     std::shared_ptr<const gcode::ParseResult> program;
     std::vector<ToolpathSegment> prefix;   // Approach moves (planning frame), before program[first_index..]
@@ -47,6 +51,8 @@ struct JobRequest {
     bool   dry_run = false;
     bool   app_drives_spindle = false;     // Huanyang VFD from the PC: spindle changes are sync points
     double spinup_dwell_s = 0.0;           // Dwell after the board switches the spindle on
+    ToolChangeAction tool_change = ToolChangeAction::Stop;
+    double tool_change_dwell_s = 0.0;      // ToolChangeAction::Dwell
     float  pierce_delay_override_s = 0.0f;
     bool   plasma = false;
     bool   ends_with_program_end = false;  // M2 / M30: coolant off at the end as well
@@ -331,6 +337,7 @@ private:
     uint32_t    job_drain_ticket_ = 0;
     bool        job_drain_acked_ = false;
     bool        job_held_ = false;
+    bool        job_hold_seen_ = false;     // The board has reported this feed hold
     std::array<double, 4> job_pos_{};     // App machine position after the last produced move
     uint8_t     job_outputs_ = 0xFF;      // Logical outputs emitted (0xFF = unknown)
     double      job_air_left_s_ = 0.0;    // Air post-flow still to come after the lines produced so far

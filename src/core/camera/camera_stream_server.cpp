@@ -1,4 +1,5 @@
 #include "core/camera/camera_stream_server.h"
+#include "core/util/utf8_path.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1050,11 +1051,7 @@ std::string CameraStreamServer::buildTelemetryJson() const {
 
     std::string base_file = "None";
     if (!file_str.empty()) {
-        try {
-            base_file = std::filesystem::path(file_str).filename().string();
-        } catch (...) {
-            base_file = file_str;
-        }
+        base_file = util::pathToUtf8(util::pathFromUtf8(file_str).filename());
     }
 
     auto finite = [](double v) { return std::isfinite(v) ? v : 0.0; };

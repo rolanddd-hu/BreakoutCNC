@@ -96,11 +96,19 @@ struct SurfaceHeightMap {
         }
 
         // Bicubic Catmull-Rom Spline Interpolation:
-        // C1 continuous tangents matching adjacent cell boundaries
+        // C1 continuous tangents matching adjacent cell boundaries.
+        // Beyond the border the slope of the last cell goes on. With the border height repeated there instead, a plain
+        // tilted surface came out bent in the outer cells
+        auto in_row = [&](int col, int row) -> double {
+            auto z = [&](int c) { return grid_z[static_cast<size_t>(row * points_x + c)]; };
+            if (col < 0) return 2.0 * z(0) - z(1);
+            if (col >= points_x) return 2.0 * z(points_x - 1) - z(points_x - 2);
+            return z(col);
+        };
         auto sample_node = [&](int col, int row) -> double {
-            col = std::clamp(col, 0, points_x - 1);
-            row = std::clamp(row, 0, points_y - 1);
-            return grid_z[static_cast<size_t>(row * points_x + col)];
+            if (row < 0) return 2.0 * in_row(col, 0) - in_row(col, 1);
+            if (row >= points_y) return 2.0 * in_row(col, points_y - 1) - in_row(col, points_y - 2);
+            return in_row(col, row);
         };
 
         // 1D Catmull-Rom polynomial evaluator across p_{-1}, p_0, p_1, p_2

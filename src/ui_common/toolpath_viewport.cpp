@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <iterator>
+#include <vector>
 
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE 0x812F
@@ -402,8 +404,29 @@ void ToolpathViewport::render(
                               tbCheckW(follow_tool_label_.c_str());
     const float tb_right_w  = tbButtonW("Detail") + (path_cache_.tools_in_file.size() > 1 ? 16.0f + 125.0f : 0.0f);
     const bool   tb_two_rows = tb_row1_w + 16.0f + tb_checks_w + 16.0f + tb_right_w > tb_w - 16.0f;
+    // Too narrow even for two rows: one control after the other, in as many rows as they need
+    std::vector<ImVec2> tb_flow;
+    float tb_flow_h = 0.0f;
+    if (tb_two_rows && (tb_row1_w + 16.0f + tb_right_w > tb_w - 16.0f || tb_checks_w > tb_w - 16.0f)) {
+        std::vector<float> widths = {tbButtonW("Fit View"), tbButtonW("View: 3D")};
+        if (has_top_down_cam && !isometric_3d_) widths.push_back(tbButtonW("Cam Overlay: OFF"));
+        if (isometric_3d_) widths.push_back(tbButtonW("Reset View"));
+        for (const char* s : {"Rapids (G0)", "Pierce Points", follow_tool_label_.c_str()}) widths.push_back(tbCheckW(s));
+        widths.push_back(tbButtonW("Detail"));
+        if (path_cache_.tools_in_file.size() > 1) widths.push_back(125.0f);
+        float x = 8.0f, y = 2.0f;
+        for (const float w : widths) {
+            if (x > 8.0f && x + w > tb_w - 8.0f) {
+                x = 8.0f;
+                y += tb_comp_h + 2.0f;
+            }
+            tb_flow.push_back(ImVec2(x, y));
+            x += w + 6.0f;
+        }
+        tb_flow_h = y + tb_comp_h + 4.0f;
+    }
     // 1px border + 2px top clearance + item(s) (2px between rows) + 2px bottom clearance + 1px border
-    const float  tb_h = tb_two_rows ? tb_comp_h * 2.0f + 8.0f : tb_comp_h + 6.0f;
+    const float  tb_h = !tb_flow.empty() ? tb_flow_h : tb_two_rows ? tb_comp_h * 2.0f + 8.0f : tb_comp_h + 6.0f;
     const ImVec2 tb_p1(tb_p0.x + tb_w, tb_p0.y + tb_h);
 
     if (!has_top_down_cam) {
@@ -1022,16 +1045,6 @@ void ToolpathViewport::render(
     const float hud_font_sz = 15.0f;
     const float box_h       = 26.0f;
     const float box_gap     = 6.0f;
-    float hud_y             = canvas_p1.y - box_h - 8.0f;
-    float cur_x             = canvas_p0.x + 10.0f;
-    // A box that does not fit next to the previous one starts a new row above them (a narrow view cut "Elapsed")
-    auto hudPlace = [&](float w) {
-        if (cur_x > canvas_p0.x + 10.0f && cur_x + w > canvas_p1.x - 10.0f) {
-            cur_x = canvas_p0.x + 10.0f;
-            hud_y -= box_h + box_gap;
-        }
-    };
-
     // Label + value + 8 px padding each side + 12 px between them (matches drawHudTextbox)
     auto hudBoxWidth = [hud_font](float font_sz, const char* label, const char* value) {
         auto text_w = [&](const char* s) {
@@ -1052,29 +1065,43 @@ void ToolpathViewport::render(
                       bbox_max_mm[0] - bbox_min_mm[0],
                       bbox_max_mm[1] - bbox_min_mm[1]);
     }
-    const float bounds_w = hudBoxWidth(hud_font_sz, "Part Bounds:", bounds_val);
-    hudPlace(bounds_w);
-    drawHudTextbox(dl, hud_font, hud_font_sz, ImVec2(cur_x, hud_y), bounds_w, box_h,
-                   "Part Bounds:", bounds_val, IM_COL32(215, 228, 245, 255));
-    cur_x += bounds_w + box_gap;
-
     char prog_val[64];
     std::snprintf(prog_val, sizeof(prog_val), "%zu / %zu (%3.0f%%)",
                   cut_done_count, segments.size(), pct_done);
-    const float prog_w = hudBoxWidth(hud_font_sz, "Progress:", prog_val);
-    hudPlace(prog_w);
-    drawHudTextbox(dl, hud_font, hud_font_sz, ImVec2(cur_x, hud_y), prog_w, box_h,
-                   "Progress:", prog_val, IM_COL32(0, 230, 140, 255));
-    cur_x += prog_w + box_gap;
-
     char elapsed_val[64];
     std::snprintf(elapsed_val, sizeof(elapsed_val), "%02d:%04.1f s",
                   elapsed_min, elapsed_sec);
-    const float elapsed_w = hudBoxWidth(hud_font_sz, "Elapsed:", elapsed_val);
-    hudPlace(elapsed_w);
-    drawHudTextbox(dl, hud_font, hud_font_sz, ImVec2(cur_x, hud_y), elapsed_w, box_h,
-                   "Elapsed:", elapsed_val, IM_COL32(255, 210, 75, 255));
-    cur_x += elapsed_w + box_gap;
+
+    struct HudBox { const char* label; const char* value; ImU32 col; float w; ImVec2 pos; };
+    HudBox boxes[] = {
+        {"Part Bounds:", bounds_val,  IM_COL32(215, 228, 245, 255), 0.0f, {}},
+        {"Progress:",    prog_val,    IM_COL32(0, 230, 140, 255),   0.0f, {}},
+        {"Elapsed:",     elapsed_val, IM_COL32(255, 210, 75, 255),  0.0f, {}},
+    };
+    // A box that does not fit next to the previous one starts a new row above them (a narrow view cut "Elapsed").
+    // Returns the y of the highest row.
+    auto placeBoxes = [&](size_t first) {
+        float x = canvas_p0.x + 10.0f, y = canvas_p1.y - box_h - 8.0f;
+        for (size_t i = first; i < std::size(boxes); ++i) {
+            HudBox& b = boxes[i];
+            b.w = hudBoxWidth(hud_font_sz, b.label, b.value);
+            if (x > canvas_p0.x + 10.0f && x + b.w > canvas_p1.x - 10.0f) {
+                x = canvas_p0.x + 10.0f;
+                y -= box_h + box_gap;
+            }
+            b.pos = ImVec2(x, y);
+            x += b.w + box_gap;
+        }
+        return y;
+    };
+    // In a low view the size of the part goes first, then every box that would lie on the zoom and angle boxes
+    const float hud_top = tb_p1.y + 4.0f + 24.0f + 4.0f;
+    const size_t first_box = placeBoxes(0) < hud_top ? 1 : 0;
+    if (first_box > 0) placeBoxes(first_box);
+    for (size_t i = first_box; i < std::size(boxes); ++i) {
+        const HudBox& b = boxes[i];
+        if (b.pos.y >= hud_top) drawHudTextbox(dl, hud_font, hud_font_sz, b.pos, b.w, box_h, b.label, b.value, b.col);
+    }
 
     // Top-Left Viewport HUD Overlay: Zoom & 3D RMB readouts right below the top-left view buttons
     const float top_hud_y   = tb_p1.y + 4.0f;
@@ -1093,8 +1120,9 @@ void ToolpathViewport::render(
         char rot_val[64];
         std::snprintf(rot_val, sizeof(rot_val), "Y:%+.0f P:%+.0f", view_yaw_deg_, view_pitch_deg_);
         const float rot_w = hudBoxWidth(top_font_sz, "3D RMB:", rot_val);
-        drawHudTextbox(dl, hud_font, top_font_sz, ImVec2(top_cur_x, top_hud_y), rot_w, top_box_h,
-                       "3D RMB:", rot_val, IM_COL32(190, 175, 255, 255));
+        if (top_cur_x + rot_w <= canvas_p1.x - 8.0f)
+            drawHudTextbox(dl, hud_font, top_font_sz, ImVec2(top_cur_x, top_hud_y), rot_w, top_box_h,
+                           "3D RMB:", rot_val, IM_COL32(190, 175, 255, 255));
         top_cur_x += rot_w + box_gap;
     } else if (in_cam_overlay) {
         const float sync_w = hudBoxWidth(top_font_sz, "Cam Sync:", "PAN/ZOOM LOCKED");
@@ -1144,13 +1172,15 @@ void ToolpathViewport::render(
 
     // 5.5 Interactive Surface Rectangle Selection Overlay
     if (selecting_surface_rect_) {
-        ImVec2 banner_p0(canvas_p0.x + 8.0f, canvas_p0.y + tb_h + 10.0f);
-        ImVec2 banner_p1(canvas_p1.x - 8.0f, banner_p0.y + 32.0f);
+        // Below the zoom and angle boxes; the text wraps in a narrow view
+        const char* banner_txt = "DRAW SURFACE PROBING RECTANGLE: Drag mouse on 2D canvas to define area  |  [Esc] Cancel";
+        const float banner_wrap = std::max(60.0f, canvas_p1.x - canvas_p0.x - 40.0f);
+        ImVec2 banner_p0(canvas_p0.x + 8.0f, top_hud_y + top_box_h + 4.0f);
+        ImVec2 banner_p1(canvas_p1.x - 8.0f, banner_p0.y + ImGui::CalcTextSize(banner_txt, nullptr, false, banner_wrap).y + 15.0f);
         dl->AddRectFilled(banner_p0, banner_p1, IM_COL32(12, 20, 32, kOverlayBgAlpha255), 4.0f);
         dl->AddRect(banner_p0, banner_p1, IM_COL32(120, 192, 255, 220), 4.0f, 0, 1.5f);
-        dl->AddText(ImVec2(banner_p0.x + 12.0f, banner_p0.y + 7.0f),
-                    IM_COL32(120, 192, 255, 255),
-                    "DRAW SURFACE PROBING RECTANGLE: Drag mouse on 2D canvas to define area  |  [Esc] Cancel");
+        dl->AddText(nullptr, 0.0f, ImVec2(banner_p0.x + 12.0f, banner_p0.y + 7.0f), IM_COL32(120, 192, 255, 255),
+                    banner_txt, nullptr, banner_wrap);
 
         if (surface_rect_drag_active_) {
             ImVec2 rmin(std::min(surface_rect_start_px_.x, mpos.x), std::min(surface_rect_start_px_.y, mpos.y));
@@ -1237,13 +1267,19 @@ void ToolpathViewport::render(
     {
         // 2px clearance above and below the action components
         ImGui::SetCursorPosY(2.0f);
+        size_t tb_item = 0;
+        auto nextItem = [&](float x = 0.0f, float gap = -1.0f) { // Place of the next control
+            ++tb_item;
+            if (tb_item < tb_flow.size()) ImGui::SetCursorPos(tb_flow[tb_item]);
+            else ImGui::SameLine(x, gap);
+        };
 
         ImGui::BeginDisabled(in_cam_overlay || in_cam_calibration);
         if (ImGui::Button("Fit View")) {
             initial_fit_done_ = false;
         }
         ImGui::EndDisabled();
-        ImGui::SameLine();
+        nextItem();
         if (ImGui::Button(isometric_3d_ ? "View: 3D" : "View: 2D")) {
             setIsometric3D(!isometric_3d_);
             if (on_view_changed_) on_view_changed_();
@@ -1252,7 +1288,7 @@ void ToolpathViewport::render(
             ImGui::SetTooltip("Switch between 3D Isometric (RMB drag to rotate) and 2D Top (XY) view");
         }
         if (has_top_down_cam && !isometric_3d_) {
-            ImGui::SameLine();
+            nextItem();
             if (in_cam_calibration) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.08f, 0.95f));
                 if (ImGui::Button("Exit Cam Calib")) {
@@ -1285,7 +1321,7 @@ void ToolpathViewport::render(
             }
         }
         if (isometric_3d_) {
-            ImGui::SameLine();
+            nextItem();
             if (ImGui::Button("Reset View")) {
                 resetView();
                 if (on_view_changed_) on_view_changed_();
@@ -1297,7 +1333,9 @@ void ToolpathViewport::render(
 
         // Distinct spacing between the View buttons and the checkboxes (or the second row)
         const float tb_row1_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
-        if (tb_two_rows) {
+        if (!tb_flow.empty()) {
+            nextItem();
+        } else if (tb_two_rows) {
             ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x, 2.0f + tb_comp_h + 2.0f));
         } else {
             ImGui::SameLine(0.0f, 16.0f);
@@ -1305,11 +1343,11 @@ void ToolpathViewport::render(
         if (ImGui::Checkbox("Rapids (G0)", &show_rapids_)) {
             if (on_view_changed_) on_view_changed_();
         }
-        ImGui::SameLine();
+        nextItem();
         if (ImGui::Checkbox("Pierce Points", &show_pierces_)) {
             if (on_view_changed_) on_view_changed_();
         }
-        ImGui::SameLine();
+        nextItem();
         if (ImGui::Checkbox(follow_tool_label_.c_str(), &follow_torch_)) {
             if (on_view_changed_) on_view_changed_();
         }
@@ -1335,13 +1373,15 @@ void ToolpathViewport::render(
         } else if (telemetry.surface_compensation_active) {
             std::snprintf(surface_txt, sizeof(surface_txt), "Surface compensated: %.0f%%", telemetry.surface_height_map->smoothness * 100.0f);
         }
-        if (surface_txt[0] != '\0' && after_checkboxes_x + ImGui::CalcTextSize(surface_txt).x + group_gap <= surface_limit_x) {
+        if (surface_txt[0] != '\0' && tb_flow.empty() && after_checkboxes_x + ImGui::CalcTextSize(surface_txt).x + group_gap <= surface_limit_x) {
             ImGui::SameLine(0.0f, group_gap);
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(surface_col, "%s", surface_txt);
         }
 
-        if (tb_two_rows) {
+        if (!tb_flow.empty()) {
+            nextItem();
+        } else if (tb_two_rows) {
             ImGui::SetCursorPos(ImVec2(right_group_x, 2.0f)); // First row, right end
         } else {
             ImGui::SameLine(right_group_x);
@@ -1374,7 +1414,7 @@ void ToolpathViewport::render(
 
         // Multi-tool filter selector (if program contains more than 1 tool)
         if (show_tool_combo) {
-            ImGui::SameLine(0.0f, group_gap);
+            nextItem(0.0f, group_gap);
             ImGui::SetNextItemWidth(combo_w);
             char combo_preview[64];
             if (selected_tool_filter_ == 0) {

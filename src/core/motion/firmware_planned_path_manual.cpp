@@ -318,6 +318,7 @@ void FirmwarePlannedPath::hold() {
     }
     protocol_.realtime(Realtime::FeedHold, fw_.top_bit_realtime);
     job_held_ = true;
+    job_hold_seen_ = false;
     hold_at_ = Clock::now();
     hold_hung_told_ = false;
 }

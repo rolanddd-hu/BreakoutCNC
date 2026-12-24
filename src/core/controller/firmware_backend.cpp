@@ -111,7 +111,7 @@ void FirmwareBackend::fwSpindleSpeedChangedLocked() {
 }
 
 bool FirmwareBackend::fwStartJobLocked(size_t start_seg, JobStartMode mode) {
-    mc_.job_frame_ = mc_.jobFrameLocked();
+    mc_.job_frame_ = mc_.jobFrameLocked(&mc_.job_start_);
     size_t program_first = start_seg;
     std::array<double, 4> plan_start{};
     std::vector<ToolpathSegment> prefix = mc_.buildJobPrefixLocked(start_seg, mode, program_first, plan_start);
@@ -138,6 +138,10 @@ bool FirmwareBackend::fwStartJobLocked(size_t start_seg, JobStartMode mode) {
     jr.dry_run = mc_.telemetry_.dry_run_mode;
     jr.app_drives_spindle = mc_.config_.vfd.enabled && mc_.config_.is_mill;
     jr.spinup_dwell_s = mc_.config_.is_mill ? mc_.config_.spindle_ramp_up_s : 0.0;
+    jr.tool_change = mc_.config_.tool_change.mode == ToolChangeMode::IgnoreM6 ? motion::ToolChangeAction::Ignore
+                     : mc_.config_.toolChangeIsDwell()                        ? motion::ToolChangeAction::Dwell
+                                                                              : motion::ToolChangeAction::Stop;
+    jr.tool_change_dwell_s = std::max(0.2, mc_.config_.tool_change.atc_dwell_seconds);
     jr.pierce_delay_override_s = mc_.telemetry_.pierce_delay_override_s;
     jr.ends_with_program_end = mc_.program_->ends_with_program_end;
     jr.touch_off_before_pierce = mc_.touchOffBeforePierceLocked();
@@ -157,21 +161,37 @@ bool FirmwareBackend::fwStartJobLocked(size_t start_seg, JobStartMode mode) {
     return true;
 }
 
-void FirmwareBackend::fwToolChangeLocked(const ToolpathSegment& seg) {
-    // Same as the slice path (sendQueuedSliceLocked): spindle off, then m6.lua or retract and wait for the operator
+void FirmwareBackend::fwSpindleOffForToolChangeLocked() {
     mc_.manual_spindle_requested_      = false;
-    fw_job_spindle_on_             = false;
+    fw_job_spindle_on_                 = false;
     mc_.telemetry_.torch_or_spindle_on = false;
     mc_.telemetry_.outputs_bitmask    &= ~(core::OutputBit::OUT1_TorchOrSpindle | core::OutputBit::OUT2_SpindleDir);
-    mc_.telemetry_.axis_vel_mm_min     = {0.0, 0.0, 0.0, 0.0};
-    mc_.telemetry_.pending_tool_number      = (seg.tool_number > 0) ? seg.tool_number : 1;
-    mc_.telemetry_.pending_tool_description = mc_.toolDescriptionLocked(mc_.telemetry_.pending_tool_number);
-    mc_.telemetry_.active_segment_index     = seg.segment_index + 1;
-    mc_.telemetry_.active_gcode_line_index  = seg.gcode_line;
-    mc_.telemetry_.segment_progress_0_to_1  = 0.0f;
-    mc_.telemetry_.state = ControllerState::ToolChangeHold;
     fw_outputs_applied_ = 0xFF;
     fwApplyOutputsLocked(mc_.telemetry_.outputs_bitmask);
+}
+
+// The slice path does this with every slice it sends
+void FirmwareBackend::fwTakeProgramFrameLocked(size_t segment) {
+    const auto& segs = mc_.program_->segments;
+    if (segment >= segs.size()) return;
+    const auto& seg = segs[segment];
+    mc_.takeProgramFrameLocked(planner::TrajectoryPlanner::workspaceFor(seg, mc_.job_frame_), seg.tlo_tool,
+                               planner::TrajectoryPlanner::toolLengthFor(seg, mc_.job_frame_));
+}
+
+void FirmwareBackend::fwToolChangeLocked(const ToolpathSegment& seg, bool typed) {
+    // Same as the slice path (sendQueuedSliceLocked): spindle off, then m6.lua or retract and wait for the operator
+    mc_.telemetry_.axis_vel_mm_min          = {0.0, 0.0, 0.0, 0.0};
+    mc_.telemetry_.pending_tool_number      = (seg.tool_number > 0) ? seg.tool_number : 1;
+    mc_.telemetry_.pending_tool_typed       = typed;
+    mc_.telemetry_.pending_tool_description = mc_.toolDescriptionLocked(mc_.telemetry_.pending_tool_number);
+    if (!typed) { // A typed tool change (MDI) leaves the program where it is
+        mc_.telemetry_.active_segment_index    = seg.segment_index + 1;
+        mc_.telemetry_.active_gcode_line_index = seg.gcode_line;
+        mc_.telemetry_.segment_progress_0_to_1 = 0.0f;
+    }
+    mc_.telemetry_.state = ControllerState::ToolChangeHold;
+    fwSpindleOffForToolChangeLocked();
 
     if (mc_.runM6ScriptLocked()) return;
     const auto moves = mc_.toolChangeMovesLocked();
@@ -269,7 +289,9 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
                 if (e.ok) {
                     const uint8_t n = mc_.fw_->capabilities().axis_count;
                     for (size_t a = 0; a < 4; ++a) {
-                        if (a < n && (fw_homing_mask_ == 0 || ((fw_homing_mask_ >> a) & 1U))) mc_.telemetry_.axis_homed[a] = true;
+                        if (a >= n || (fw_homing_mask_ != 0 && !((fw_homing_mask_ >> a) & 1U))) continue;
+                        mc_.telemetry_.axis_homed[a] = true;
+                        mc_.axisHomedLocked(a);
                     }
                     if (fw_homing_mask_ == 0 || (fw_homing_mask_ & 0x04)) {
                         mc_.tool_ref_contact_valid_ = false;
@@ -313,13 +335,14 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
             break; // updateContinuousJogLocked() ends the jog once the board is idle
         case K::JobSyncPoint: {
             const auto kind = static_cast<motion::SyncKind>(e.code);
+            if (kind != motion::SyncKind::TouchOff || e.from_program) fwTakeProgramFrameLocked(e.segment_index);
             if (e.auto_air_off) {
                 mc_.telemetry_.outputs_bitmask &= ~core::OutputBit::OUT3_FloodCoolant;
                 mc_.telemetry_.laser_air_assist_active = false;
             }
             if (kind == motion::SyncKind::ToolChange) {
                 if (e.segment_index < mc_.program_->segments.size()) {
-                    fwToolChangeLocked(mc_.program_->segments[e.segment_index]);
+                    fwToolChangeLocked(mc_.program_->segments[e.segment_index], false);
                 } else {
                     mc_.telemetry_.state = ControllerState::Idle;
                 }
@@ -379,6 +402,8 @@ void FirmwareBackend::fwHandleEventLocked(const motion::PathEvent& e) {
                     }
                     mc_.telemetry_.active_segment_index = mc_.program_->segments.size();
                     mc_.telemetry_.segment_progress_0_to_1 = 1.0f;
+                    fwTakeProgramFrameLocked(mc_.program_->segments.size() - 1);
+                    mc_.programFinishedLocked();
                 } else {
                     // The stop sequence resets the board, which switches spindle and coolant off
                     mc_.telemetry_.outputs_bitmask &= ~(core::OutputBit::OUT3_FloodCoolant | core::OutputBit::OUT4_MistCoolant);
@@ -451,6 +476,8 @@ void FirmwareBackend::fwTickLocked() {
         mc_.telemetry_.active_gcode_line_index = fb.active_line;
         mc_.telemetry_.segment_progress_0_to_1 = fb.segment_progress;
         mc_.telemetry_.progress_is_estimate    = fb.progress_is_estimate;
+        mc_.takeProgramToolLocked(fb.active_segment);
+        fwTakeProgramFrameLocked(fb.active_segment);
         mc_.telemetry_.outputs_bitmask = static_cast<uint8_t>(
             (mc_.telemetry_.outputs_bitmask & ~(core::OutputBit::OUT3_FloodCoolant | core::OutputBit::OUT4_MistCoolant)) |
             (fb.flood_on ? core::OutputBit::OUT3_FloodCoolant : 0) | (fb.mist_on ? core::OutputBit::OUT4_MistCoolant : 0));
@@ -466,7 +493,7 @@ void FirmwareBackend::fwTickLocked() {
     } else if (s == ControllerState::PausedHold && mc_.fw_->jobActive()) {
         if (fb.state == motion::PathState::Held || fb.state == motion::PathState::Holding) {
             fw_seen_held_ = true;
-        } else if (fb.state == motion::PathState::Moving && fw_seen_held_) {
+        } else if ((fb.state == motion::PathState::Moving || fb.state == motion::PathState::Idle) && fw_seen_held_) {
             mc_.telemetry_.state = ControllerState::RunningGCode; // Resumed from the board's cycle start button
             fw_seen_held_ = false;
         }
@@ -673,8 +700,27 @@ bool FirmwareBackend::jobSpindleFromBoard(bool& on, bool& ccw) const {
 
 bool FirmwareBackend::queuedJobSpindle(uint8_t&, bool&) const { return false; }
 
-bool FirmwareBackend::startManualMoves(const std::vector<ToolpathSegment>& moves, ControllerState state, ManualMovePlan) {
+bool FirmwareBackend::startManualMoves(const std::vector<ToolpathSegment>& moves, ControllerState state, ManualMovePlan plan) {
     if (moves.empty()) return true;
+    if (plan == ManualMovePlan::Mdi && mc_.config_.tool_change.mode != ToolChangeMode::IgnoreM6) {
+        // T2 M6 typed: as on the slice path, the tool change comes first and the rest of the line is not run
+        for (const auto& seg : moves) {
+            if (seg.type != SegmentType::ToolChange) continue;
+            if (!mc_.fwReadyLocked()) {
+                mc_.telemetry_.active_fault_message = "Tool change rejected: the board is not ready";
+                return false;
+            }
+            if (mc_.config_.toolChangeIsDwell()) {
+                fwSpindleOffForToolChangeLocked();
+                ToolpathSegment wait{};
+                wait.type = SegmentType::Dwell;
+                wait.dwell_seconds = std::max(0.2, mc_.config_.tool_change.atc_dwell_seconds);
+                return fwStartManualMovesLocked({wait}, state);
+            }
+            fwToolChangeLocked(seg, true);
+            return true;
+        }
+    }
     return fwStartManualMovesLocked(moves, state);
 }
 
@@ -781,6 +827,10 @@ bool FirmwareBackend::startJob(size_t start_seg, JobStartMode mode) {
 }
 
 bool FirmwareBackend::resumeHeldJob() {
+    if (!mc_.fw_->jobActive() && fw_program_stop_ && fw_resume_segment_ >= mc_.program_->segments.size()) {
+        finishJob(); // Nothing comes after the M0 / M1
+        return true;
+    }
     if (!mc_.fw_->jobActive()) return false;
     // Feed hold on the board: cycle start continues the buffered motion
     mc_.fw_->resume();
@@ -788,6 +838,17 @@ bool FirmwareBackend::resumeHeldJob() {
     mc_.telemetry_.active_fault_message.clear();
     fw_state_grace_until_ = Clock::now() + std::chrono::milliseconds(400);
     return true;
+}
+
+void FirmwareBackend::finishJob() {
+    fw_program_stop_ = false;
+    mc_.telemetry_.state = ControllerState::RunningGCode; // From an M0 or from a tool change
+    mc_.telemetry_.active_fault_message.clear();
+    motion::PathEvent e;
+    e.kind = motion::PathEvent::Kind::JobFinished;
+    e.ok = true;
+    fwHandleEventLocked(e);
+    fwApplyOutputsLocked(mc_.telemetry_.outputs_bitmask); // M30: coolant off
 }
 
 void FirmwareBackend::pauseJob() {

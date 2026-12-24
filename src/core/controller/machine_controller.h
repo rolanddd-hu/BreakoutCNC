@@ -225,8 +225,13 @@ private:
     ControllerState restStateLocked() const noexcept;
     // Door closed, chiller flowing and no PSU fault (inputs that are not configured count as fine)
     bool laserInterlocksOkLocked() const noexcept;
-    // M6: runs the M6 script when it is enabled and found (it continues the job itself); false = not started
+    // M6: runs the M6 script when it is enabled and found; false = not started. When the script ends well, it continues
+    // the job, or only takes over the tool after a typed tool change (telemetry_.pending_tool_typed).
     bool runM6ScriptLocked();
+    // The program runs this segment: its tool is in the spindle once it has passed an M6 (without one it is not known)
+    void takeProgramToolLocked(size_t segment);
+    // A typed tool change is done: the new tool is in the spindle, nothing starts
+    void finishTypedToolChangeLocked();
     // Description of a tool from the program's comments ("(T2 D=6 flat end mill)"), empty if none
     std::string toolDescriptionLocked(uint16_t tool) const;
     // Retract to the tool change height and the optional park position (within the soft limits)
@@ -253,6 +258,8 @@ private:
     void syncSlavedOffsetsLocked();
     bool refuseSlavedAxisLocked(size_t axis, const char* what);
     double wcsOffsetForLocked(size_t axis, double work_value) const;
+    /// False with a message when a work offset is impossibly large
+    bool workOffsetAllowedLocked(double offset);
     void setActiveWcsAxisLocked(size_t axis, double wcs_offset);
     void updateActiveToolLengthLocked();
     bool setToolLengthOffsetLocked(uint16_t tool);
@@ -263,8 +270,24 @@ private:
                                bool rapid = false);
 
     // Job planning
-    planner::FrameContext jobFrameLocked() const;
-    bool validateProgramForRunLocked(size_t start_seg);
+    // Where the program was started. Axes it has not named yet, and moves by a distance (G91), count from there, also when
+    // the job goes on after a stop.
+    struct JobStart {
+        bool                  valid = false;
+        std::array<double, 4> machine_mm{};
+        uint8_t               workspace = 0;  // Active then: a program without G54 ... G59 runs in it
+        std::array<bool, 4>   homed{};
+        uint8_t               lost_axes = 0;  // Homed for the first time since: machine_mm means nothing any more
+    };
+    JobStart jobStartLocked(size_t start_seg) const; // For a Cycle Start at this segment
+    uint8_t startWorkspaceLocked() const;
+    void noteJobPlaceLocked(); // Every tick
+    void axisHomedLocked(size_t axis);
+    void takeProgramFrameLocked(uint8_t workspace, uint16_t tlo_tool, double tlo_mm);
+    void programFinishedLocked();
+    // start = nullptr: the loaded program, not started
+    planner::FrameContext jobFrameLocked(const JobStart* start = nullptr) const;
+    bool validateProgramForRunLocked(size_t start_seg, const JobStart& start);
     void setProgramLocked(std::shared_ptr<const gcode::ParseResult> program);
     // Takes the lock itself; parses outside it. wait = false (worker tick): skip if another re-parse is running
     void reparseLoadedProgramIfNeeded(bool wait = true);
@@ -350,6 +373,10 @@ private:
     std::thread        surface_probing_thread_{};
     std::atomic<bool>  surface_probing_cancel_requested_{false};
     planner::FrameContext job_frame_{};
+    JobStart              job_start_{};
+    std::array<double, 4> job_left_mm_{};            // Where the job left the axes, before any other move
+    uint8_t               job_left_workspace_ = 0;   // The work coordinate system it was in then
+    bool                  moved_since_job_ = false;
     double mdi_feed_mm_min_ = 0.0;
 
 
@@ -418,6 +445,7 @@ private:
     double   torch_on_duration_s_      = 0.0;
     double   spindle_ramp_pct_         = 0.0;
     bool     manual_spindle_requested_ = false;
+    bool     keep_tool_change_ = false; // Only a move made during a tool change is stopped: the hold stays
     uint16_t target_spindle_pwm_duty_  = 500;
     int      vfd_last_run_cmd_         = 0; // 0 = stop, 1 = forward, 2 = reverse
 

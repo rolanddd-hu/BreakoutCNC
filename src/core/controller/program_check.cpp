@@ -42,6 +42,11 @@ struct LineTally {
     }
 };
 
+// An axis the program has not named yet: it stays where the tool is, or that place is not known before the start
+bool standsStill(const ToolpathSegment& seg, size_t axis, const planner::FrameContext& frame) {
+    return seg.axisFrame(axis) == kAxisFromStart && (!frame.start_known || seg.end_xyza_mm[axis] == 0.0);
+}
+
 // Every programmed point, with the offsets the job would start with, against a per-axis range: the farthest value
 // and the lines beyond each side
 struct RangeSide {
@@ -64,7 +69,7 @@ RangeScan scanAxisRanges(const std::vector<ToolpathSegment>& segs, const Machine
         if (!isMotion(seg)) continue;
         const auto t = planner::TrajectoryPlanner::transformTarget(seg, in.frame);
         for (size_t a = 0; a < 4; ++a) {
-            if (!use[a]) continue;
+            if (!use[a] || standsStill(seg, a, in.frame)) continue;
             const double m = t[a] + plan_off[a];
             const bool below = m < lo[a] - tolerance;
             const bool above = m > hi[a] + tolerance;
@@ -188,11 +193,12 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
                             s.type != SegmentType::ToolChange && s.type != SegmentType::ProgramStop;
             const bool pierce = on && !was_on;
             was_on = on;
-            if (!pierce || i == 0) continue; // The first segment: where the torch is then (checked at the pierce)
+            // The first segment, or a height not given yet: where the torch is then (checked at the pierce)
+            if (!pierce || i == 0 || (segs[i - 1].axisFrame(2) == kAxisFromStart && !fr.start_known)) continue;
             double z = planner::TrajectoryPlanner::transformTarget(segs[i - 1], fr)[2];
             if (fr.enabled) {
                 z += fr.workspace_offsets[std::min<uint8_t>(fr.plan_workspace, 5)][2] -
-                     fr.workspace_offsets[std::min<uint8_t>(s.workspace_index, 5)][2] -
+                     fr.workspace_offsets[planner::TrajectoryPlanner::workspaceOfZ(s, fr)][2] -
                      planner::TrajectoryPlanner::toolLengthFor(s, fr);
             }
             if (z >= ProbeConfig::kMinPierceHeightMm) continue;
@@ -359,7 +365,7 @@ MachineCheckResult checkProgramAgainstMachine(const gcode::ParseResult& prog, co
             const auto& s = segs[i];
             if (s.type == SegmentType::ToolChange) continue;
             const bool below_z0 = std::min(s.start_xyza_mm[2], s.end_xyza_mm[2]) < kBelowZ0;
-            if (isFeedMove(s) && below_z0 && !s.hasMachineTarget() &&
+            if (isFeedMove(s) && below_z0 && !s.hasMachineTarget() && s.axisFrame(2) != kAxisFromStart &&
                 !(s.outputs_mask & OutputBit::OUT1_TorchOrSpindle)) {
                 out.warnings.push_back({ProgramIssueKind::Warning, s.gcode_line,
                                         "Feed move below Z0 while the spindle is off (no M3 / M4 in effect). Start "
